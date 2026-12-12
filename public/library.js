@@ -197,6 +197,9 @@ export function createLibraryUI(deps) {
       type: 'all',
       query: '',
       uploading: false,
+      attention: null,
+      aiSettings: null,
+      undoBanner: null,
     },
     editor: {
       key: null,
@@ -794,7 +797,8 @@ export function createLibraryUI(deps) {
         ${feedback}
         <div class="lib-exercise-actions">
           ${answered
-            ? `<button class="btn btn-ghost btn-small" type="button" data-lib-action="retry-exercise" data-ex-id="${esc(exercise.id)}">${icon('refresh')} Try again</button>`
+            ? `<button class="btn btn-ghost btn-small" type="button" data-lib-action="retry-exercise" data-ex-id="${esc(exercise.id)}">${icon('refresh')} Try again</button>
+               <button class="lib-report-link" type="button" data-lib-action="open-report" data-ex-id="${esc(exercise.id)}">🚩 Something wrong?</button>`
             : `<button class="btn btn-primary btn-small" type="button" data-lib-action="check-exercise" data-ex-id="${esc(exercise.id)}" ${saving ? 'disabled' : ''}>${saving ? 'Saving…' : `Check my answer ${icon('check')}`}</button>`}
         </div>
       </article>`;
@@ -854,8 +858,14 @@ export function createLibraryUI(deps) {
     view.teacher.loading = true;
     view.teacher.error = '';
     try {
-      const data = await api('/api/teacher/library', teacherAuthOptions());
+      const [data, attention, aiSettings] = await Promise.all([
+        api('/api/teacher/library', teacherAuthOptions()),
+        api('/api/teacher/library/attention', teacherAuthOptions()).catch(() => null),
+        api('/api/teacher/ai/settings', teacherAuthOptions()).catch(() => null),
+      ]);
       view.teacher.data = data;
+      if (attention) view.teacher.attention = attention;
+      if (aiSettings) view.teacher.aiSettings = aiSettings;
       view.teacher.authKey = authKey;
       view.teacher.loading = false;
       rerender({ keepScroll: true });
@@ -909,12 +919,25 @@ export function createLibraryUI(deps) {
       `);
     }
     const data = view.teacher.data;
+    const attSummary = view.teacher.attention?.summary || { openReports: 0, anomalies: 0 };
+    const attTotal = (attSummary.openReports || 0) + (attSummary.anomalies || 0);
+    const aiCfg = view.teacher.aiSettings;
+    const undo = view.teacher.undoBanner;
     const tabs = [
       { id: 'materials', label: 'Materials', icon: 'library' },
       { id: 'folders', label: 'Folders', icon: 'folder' },
       { id: 'progress', label: 'Progress', icon: 'chart' },
+      { id: 'attention', label: attTotal ? `Needs attention (${attTotal})` : 'Needs attention', icon: 'sparkle' },
     ];
     return teacherShell(`
+      ${undo ? `
+        <div class="lib-undo-banner" role="status">
+          <span>${icon('check')} <strong>${esc(undo.message)}</strong>${undo.regradedCount ? ` · Re-marked ${undo.regradedCount} learner answer${undo.regradedCount === 1 ? '' : 's'}` : ''}</span>
+          <div class="lib-undo-actions">
+            <button class="btn btn-soft btn-small" type="button" data-lib-action="undo-commit" data-id="${esc(undo.materialId)}" data-rev="${esc(undo.previousRev)}">Undo</button>
+            <button class="icon-button" type="button" data-lib-action="dismiss-undo" aria-label="Dismiss">${icon('close')}</button>
+          </div>
+        </div>` : ''}
       <section class="lib-teacher-intro">
         <div>
           <p class="eyebrow">Beyond the built-in course</p>
@@ -922,6 +945,7 @@ export function createLibraryUI(deps) {
           <p>Add your own textbooks, worksheets, readings, words, grammar notes and exercises. Nothing here changes the original New Concept English lessons.</p>
         </div>
         <div class="lib-teacher-actions">
+          <button class="btn btn-soft btn-small" type="button" data-lib-action="ai-settings">${icon('sparkle')} ${aiCfg?.configured ? 'AI connected' : 'AI settings'}</button>
           <button class="btn btn-soft btn-small" type="button" data-lib-action="new-folder">${icon('folder')} New folder</button>
           <button class="btn btn-soft btn-small" type="button" data-lib-action="import-markdown">${icon('edit')} Import Markdown</button>
           <button class="btn btn-soft btn-small" type="button" data-lib-action="upload">${icon('upload')} Upload files</button>
@@ -933,7 +957,7 @@ export function createLibraryUI(deps) {
         <article class="kpi-card kpi-sky"><span class="kpi-icon">${icon('library')}</span><span class="kpi-label">Materials</span><strong>${data.stats.materials}</strong><span class="kpi-note">${data.stats.published} published to learners</span></article>
         <article class="kpi-card kpi-mint"><span class="kpi-icon">${icon('checkCircle')}</span><span class="kpi-label">Completion</span><strong>${data.stats.completionRate}<span class="kpi-denominator">%</span></strong><span class="kpi-note">${data.stats.completed} finished assignments</span></article>
         <article class="kpi-card kpi-sun"><span class="kpi-icon">${icon('folder')}</span><span class="kpi-label">Folders</span><strong>${data.stats.folders}</strong><span class="kpi-note">${data.stats.drafts} draft material${data.stats.drafts === 1 ? '' : 's'}</span></article>
-        <article class="kpi-card kpi-rose"><span class="kpi-icon">${icon('eye')}</span><span class="kpi-label">Learner opens</span><strong>${data.stats.opened}</strong><span class="kpi-note">Across all assigned materials</span></article>
+        <article class="kpi-card kpi-rose"><span class="kpi-icon">${icon('eye')}</span><span class="kpi-label">Learner opens</span><strong>${data.stats.opened}</strong><span class="kpi-note">${attTotal ? `${attTotal} item${attTotal === 1 ? '' : 's'} need attention` : 'No flagged issues'}</span></article>
       </section>
 
       <nav class="teacher-section-tabs" aria-label="Material library sections">
@@ -941,7 +965,13 @@ export function createLibraryUI(deps) {
         <span class="lib-teacher-generated">${icon('clock')} Updated ${esc(new Date(data.generatedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }))}</span>
       </nav>
 
-      ${view.teacher.tab === 'materials' ? teacherMaterialsView(data) : view.teacher.tab === 'folders' ? teacherFoldersView(data) : teacherProgressView(data)}
+      ${view.teacher.tab === 'materials'
+        ? teacherMaterialsView(data)
+        : view.teacher.tab === 'folders'
+          ? teacherFoldersView(data)
+          : view.teacher.tab === 'attention'
+            ? teacherAttentionView()
+            : teacherProgressView(data)}
     `);
   }
 
@@ -1085,6 +1115,61 @@ export function createLibraryUI(deps) {
       </div>`;
   }
 
+  function teacherAttentionView() {
+    const att = view.teacher.attention || { reports: [], anomalies: [] };
+    const reports = att.reports || [];
+    const anomalies = att.anomalies || [];
+    const aiReady = Boolean(view.teacher.aiSettings?.configured);
+    const reasonLabels = {
+      wrong_answer: 'Answer seems wrong',
+      typo: 'Typo / spelling',
+      confusing: 'Question is confusing',
+      cn_wrong: 'Chinese help issue',
+    };
+    return `
+      <div class="lib-attention-grid">
+        <section class="panel">
+          <div class="panel-header compact">
+            <div><p class="eyebrow">Learner feedback</p><h2>Flagged questions (${reports.length})</h2></div>
+          </div>
+          ${reports.length ? reports.map((r) => `
+            <article class="lib-attention-card">
+              <div class="lib-attention-head">
+                <strong>${esc(r.materialTitle)} · ${esc(r.exerciseLabel || 'Question')}</strong>
+                <span class="lib-cn-flag">${esc(reasonLabels[r.reason] || r.reason)}</span>
+              </div>
+              ${r.prompt ? `<p class="lib-attention-prompt">${esc(r.prompt)}</p>` : ''}
+              ${r.note ? `<p class="lib-attention-note">Learner note: “${esc(r.note)}”</p>` : ''}
+              <p class="muted lib-attention-meta">Reported by ${esc(r.studentName || 'Learner')} · ${esc(new Date(r.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }))}</p>
+              <div class="lib-attention-actions">
+                ${aiReady && !r.exerciseMissing ? `<button class="btn btn-primary btn-small" type="button" data-lib-action="open-ai-fix" data-id="${esc(r.materialId)}" data-ex-id="${esc(r.exerciseId)}" data-report-id="${esc(r.id)}" data-preset="${esc(reasonLabels[r.reason] || '')}">${icon('sparkle')} Fix with AI</button>` : ''}
+                <button class="btn btn-soft btn-small" type="button" data-lib-action="edit-material" data-id="${esc(r.materialId)}">${icon('edit')} Edit manually</button>
+                <button class="btn btn-ghost btn-small" type="button" data-lib-action="resolve-report" data-id="${esc(r.id)}">${icon('check')} Resolve</button>
+              </div>
+            </article>`).join('') : '<p class="muted">No open student reports. Learners can flag any question after answering it.</p>'}
+        </section>
+
+        <section class="panel">
+          <div class="panel-header compact">
+            <div><p class="eyebrow">Offline class analysis</p><h2>Possible answer-key issues (${anomalies.length})</h2></div>
+          </div>
+          ${anomalies.length ? anomalies.map((a) => `
+            <article class="lib-attention-card">
+              <div class="lib-attention-head">
+                <strong>${esc(a.materialTitle)} · ${esc(a.exerciseLabel)}</strong>
+                <span class="lib-cn-flag">${a.type === 'invalid_answer_key' ? 'Missing answer key' : 'High wrong-option cluster'}</span>
+              </div>
+              <p class="lib-attention-prompt">${esc(a.prompt)}</p>
+              <p class="lib-attention-note">${esc(a.message)}</p>
+              <div class="lib-attention-actions">
+                ${aiReady ? `<button class="btn btn-primary btn-small" type="button" data-lib-action="open-ai-fix" data-id="${esc(a.materialId)}" data-ex-id="${esc(a.exerciseId)}" data-preset="Check if the answer key is correct">${icon('sparkle')} Check with AI</button>` : ''}
+                <button class="btn btn-soft btn-small" type="button" data-lib-action="edit-material" data-id="${esc(a.materialId)}">${icon('edit')} Edit manually</button>
+              </div>
+            </article>`).join('') : '<p class="muted">No unusual answer clusters detected yet (flags appear automatically when ≥40% of ≥3 learners choose the same wrong option).</p>'}
+        </section>
+      </div>`;
+  }
+
   function teacherProgressView(data) {
     const rows = data.materials.filter((material) => material.status !== 'archived');
     const learnerTotals = {};
@@ -1207,7 +1292,11 @@ export function createLibraryUI(deps) {
     return teacherShell(`
       <div class="lib-reader-topline">
         <a class="text-link" href="#/teacher/library">${icon('arrowLeft')} Material library</a>
-        <span class="lib-editor-mode">${isNew ? 'New material' : `Editing · ${esc(material.title || 'Untitled')}`}</span>
+        <div class="lib-editor-top-tools">
+          <span class="lib-editor-mode">${isNew ? 'New material' : `Editing · ${esc(material.title || 'Untitled')} (v${material.rev || 1})`}</span>
+          ${!isNew ? `<button class="btn btn-soft btn-small" type="button" data-lib-action="open-ai-fix" data-id="${esc(material.id)}">${icon('sparkle')} Improve with AI</button>` : ''}
+          ${!isNew ? `<button class="btn btn-ghost btn-small" type="button" data-lib-action="open-history" data-id="${esc(material.id)}">${icon('clock')} History / Undo</button>` : ''}
+        </div>
       </div>
       <form id="lib-editor-form" class="lib-editor" data-id="${esc(material.id || '')}">
         <section class="panel lib-editor-section">
@@ -1371,7 +1460,11 @@ export function createLibraryUI(deps) {
     const overlay = view.overlay;
     let content = '';
     if (overlay.type === 'upload') content = uploadOverlay(overlay);
-    else if (overlay.type === 'import-markdown') content = importMarkdownOverlay();
+    else if (overlay.type === 'import-markdown') content = importMarkdownOverlay(overlay);
+    else if (overlay.type === 'ai-settings') content = aiSettingsOverlay(overlay);
+    else if (overlay.type === 'ai-fix') content = aiFixOverlay(overlay);
+    else if (overlay.type === 'history') content = historyOverlay(overlay);
+    else if (overlay.type === 'report') content = reportOverlay(overlay);
     else if (overlay.type === 'assign') content = assignOverlay(overlay);
     else if (overlay.type === 'folder') content = folderOverlay(overlay);
     else if (overlay.type === 'preview') content = previewOverlay(overlay);
@@ -1391,40 +1484,251 @@ export function createLibraryUI(deps) {
       </div>`;
   }
 
-  function importMarkdownOverlay() {
+  function importMarkdownOverlay(overlay = {}) {
     const folders = view.teacher.data?.folders || [];
     const students = view.teacher.data?.students || [];
     const classes = view.teacher.data?.classes || state.classes || [];
-    const defaultFolder = folders.find((f) => f.id === 'fld_grammar_micro')?.id || folders[0]?.id || '';
+    const defaultFolder = overlay.folderId ?? (folders.find((f) => f.id === 'fld_grammar_micro')?.id || folders[0]?.id || '');
+    const dry = overlay.dryRunResult || null;
+    const aiReady = Boolean(view.teacher.aiSettings?.configured);
     return `
       <div class="lib-modal" role="dialog" aria-modal="true" aria-labelledby="lib-md-title" data-lib-stop>
-        ${modalHead('Batch production', 'Import Markdown lessons', 'Paste 1 or multiple lessons from NotebookLM / Gemini (each starting with "# Title: ..."). Exercises, Tier 1–3 badges and per-question Chinese support are parsed automatically.')}
+        ${modalHead('Batch production', 'Import Markdown lessons', 'Step 1: Check & preview lessons (no data written yet). Step 2: Review any warnings, optionally repair, then confirm import.')}
         <form id="lib-import-md-form" class="lib-form">
           <div class="lib-field">
-            <label for="lib-md-input">Markdown content</label>
-            <textarea id="lib-md-input" name="markdown" rows="10" required placeholder="# Title: 01 · Present Simple&#10;* Summary: ..."></textarea>
+            <label for="lib-md-input">Markdown content (1 or multiple lessons starting with "# Title: ...")</label>
+            <textarea id="lib-md-input" name="markdown" rows="${dry ? 5 : 9}" required placeholder="# Title: 01 · Present Simple&#10;* Summary: ...">${esc(overlay.markdown || '')}</textarea>
           </div>
           <div class="lib-form-grid">
             <div class="lib-field"><label for="lib-md-folder">Folder</label><select id="lib-md-folder" name="folderId"><option value="">Unfiled</option>${folders.map((folder) => `<option value="${esc(folder.id)}" ${folder.id === defaultFolder ? 'selected' : ''}>${esc(folder.name)}</option>`).join('')}</select></div>
-            <div class="lib-field"><label for="lib-md-status">Visibility</label><select id="lib-md-status" name="status"><option value="draft">Draft — review before publishing</option><option value="published" selected>Published — learners can see it</option></select></div>
+            <div class="lib-field"><label for="lib-md-status">Visibility</label><select id="lib-md-status" name="status"><option value="draft" ${(overlay.status || 'draft') === 'draft' ? 'selected' : ''}>Draft — review before publishing (Recommended)</option><option value="published" ${overlay.status === 'published' ? 'selected' : ''}>Published — learners can see it</option></select></div>
           </div>
-          <label class="lib-check"><input type="checkbox" name="replaceExisting" checked /> Update existing lesson if a lesson with the same title already exists</label>
+          <label class="lib-check"><input type="checkbox" name="replaceExisting" ${overlay.replaceExisting ? 'checked' : ''} /> Replace existing lesson if title matches (keeps student answers where questions match)</label>
           <fieldset class="lib-assign-field">
             <legend>Who should see it?</legend>
-            <label class="lib-radio"><input type="radio" name="assignMode" value="class" checked /> All classes</label>
-            <label class="lib-radio"><input type="radio" name="assignMode" value="classes" /> Specific classes</label>
-            <div class="lib-student-picker" data-lib-class-picker hidden>
-              ${classes.map((cls) => `<label class="lib-check"><input type="checkbox" name="classCodes" value="${esc(cls.code)}" /> ${esc(cls.name)}</label>`).join('') || '<p class="muted">No classrooms configured.</p>'}
+            <label class="lib-radio"><input type="radio" name="assignMode" value="class" ${(overlay.assignMode || 'class') === 'class' ? 'checked' : ''} /> All classes</label>
+            <label class="lib-radio"><input type="radio" name="assignMode" value="classes" ${overlay.assignMode === 'classes' ? 'checked' : ''} /> Specific classes</label>
+            <div class="lib-student-picker" data-lib-class-picker ${overlay.assignMode === 'classes' ? '' : 'hidden'}>
+              ${classes.map((cls) => `<label class="lib-check"><input type="checkbox" name="classCodes" value="${esc(cls.code)}" ${(overlay.classCodes || []).includes(cls.code) ? 'checked' : ''} /> ${esc(cls.name)}</label>`).join('') || '<p class="muted">No classrooms configured.</p>'}
             </div>
-            <label class="lib-radio"><input type="radio" name="assignMode" value="students" /> Selected learners</label>
-            <div class="lib-student-picker" data-lib-student-picker hidden>
-              ${students.map((student) => `<label class="lib-check"><input type="checkbox" name="studentIds" value="${esc(student.id)}" /> ${esc(student.name)}${student.classCode ? ` <small class="muted">(${esc(student.classCode)})</small>` : ''}</label>`).join('') || '<p class="muted">No learners yet.</p>'}
+            <label class="lib-radio"><input type="radio" name="assignMode" value="students" ${overlay.assignMode === 'students' ? 'checked' : ''} /> Selected learners</label>
+            <div class="lib-student-picker" data-lib-student-picker ${overlay.assignMode === 'students' ? '' : 'hidden'}>
+              ${students.map((student) => `<label class="lib-check"><input type="checkbox" name="studentIds" value="${esc(student.id)}" ${(overlay.studentIds || []).includes(student.id) ? 'checked' : ''} /> ${esc(student.name)}${student.classCode ? ` <small class="muted">(${esc(student.classCode)})</small>` : ''}</label>`).join('') || '<p class="muted">No learners yet.</p>'}
             </div>
           </fieldset>
-          <div id="lib-md-error" class="form-error" role="alert" hidden></div>
+          ${dry ? `
+            <div class="lib-dryrun-box">
+              <p class="eyebrow">Dry-run check (${dry.count} lesson${dry.count === 1 ? '' : 's'})</p>
+              ${(dry.previews || []).map((p, idx) => {
+                const errs = p.validation?.errors || [];
+                const warns = p.validation?.warnings || [];
+                const parseWarns = (p.diagnostics || []).filter((d) => !errs.some((e) => e.code === d.code) && !warns.some((w) => w.code === d.code));
+                const allIssues = [...errs, ...warns, ...parseWarns];
+                return `
+                  <div class="lib-dryrun-card ${errs.length ? 'has-error' : warns.length ? 'has-warn' : 'is-ok'}">
+                    <div class="lib-dryrun-head">
+                      <strong>${errs.length ? '❌' : warns.length ? '⚠️' : '✅'} ${esc(p.title)}</strong>
+                      <span>${esc(p.level)} · ${p.exerciseCount} Q (T1:${p.tierCounts[1]} T2:${p.tierCounts[2]} T3:${p.tierCounts[3]}) · CN:${p.cnCount}/${p.exerciseCount}</span>
+                    </div>
+                    ${p.impact ? `<p class="lib-dryrun-impact">Replaces existing lesson: ${p.impact.answersKept} learner answer(s) kept, ${p.impact.answersDropped} dropped.</p>` : ''}
+                    ${allIssues.length ? `
+                      <ul class="lib-dryrun-issues">
+                        ${allIssues.slice(0, 6).map((item) => `<li class="sev-${esc(item.severity)}">${item.line ? `L${item.line}: ` : ''}${esc(item.message)}</li>`).join('')}
+                        ${allIssues.length > 6 ? `<li class="muted">+ ${allIssues.length - 6} more note(s)</li>` : ''}
+                      </ul>
+                      <div class="lib-dryrun-tools">
+                        <button class="btn btn-ghost btn-small" type="button" data-lib-action="copy-repair-prompt" data-idx="${idx}">${icon('copy')} Copy repair prompt (free)</button>
+                        ${aiReady ? `<button class="btn btn-soft btn-small" type="button" data-lib-action="ai-repair-lesson" data-idx="${idx}" ${overlay.repairingIdx === idx ? 'disabled' : ''}>${icon('sparkle')} ${overlay.repairingIdx === idx ? 'Repairing…' : 'AI repair this lesson'}</button>` : ''}
+                      </div>` : ''}
+                  </div>`;
+              }).join('')}
+            </div>` : ''}
+          <div id="lib-md-error" class="form-error" role="alert" ${overlay.error ? '' : 'hidden'}>${overlay.error ? esc(overlay.error) : ''}</div>
           <div class="lib-modal-actions">
             <button class="btn btn-ghost" type="button" data-lib-action="close-overlay">Cancel</button>
-            <button class="btn btn-primary" type="submit" id="lib-md-submit">${icon('check')} Import lessons</button>
+            <button class="btn btn-soft" type="button" data-lib-action="dryrun-markdown" ${overlay.busy ? 'disabled' : ''}>${overlay.busy === 'dry' ? 'Checking…' : 'Check & preview'}</button>
+            ${dry ? `<button class="btn btn-primary" type="submit" id="lib-md-submit" ${overlay.busy ? 'disabled' : ''}>${overlay.busy === 'commit' ? 'Importing…' : `${icon('check')} Confirm & import (${dry.count})`}</button>` : ''}
+          </div>
+        </form>
+      </div>`;
+  }
+
+  function aiSettingsOverlay(overlay = {}) {
+    const cfg = overlay.settings || view.teacher.aiSettings || {
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
+      baseUrl: 'https://api.openai.com/v1',
+      keySet: false,
+      keyHint: '',
+      dailyCallCap: 100,
+      usage: { calls: 0, inputTokens: 0, outputTokens: 0 },
+      localhostAllowed: false,
+    };
+    const isCompat = (overlay.provider || cfg.provider) === 'openaiCompat';
+    return `
+      <div class="lib-modal lib-modal-small" role="dialog" aria-modal="true" aria-labelledby="lib-ai-settings-title" data-lib-stop>
+        ${modalHead('Optional teacher assistant', 'AI settings (BYOK)', 'Connect your own Gemini or OpenAI-compatible API key so you can fix questions and repair imports directly in the browser. Classroom lessons still work 100% offline without AI.')}
+        <p class="lib-privacy-pill">${icon('lock')} Privacy: Only lesson text is sent to the AI. Student names, IDs and class codes are never sent.</p>
+        ${overlay.error ? `<div class="form-error" role="alert">${esc(overlay.error)}</div>` : ''}
+        ${overlay.statusMsg ? `<div class="lib-feedback is-correct">${icon('check')}<div><p>${esc(overlay.statusMsg)}</p></div></div>` : ''}
+        <form id="lib-ai-settings-form" class="lib-form" autocomplete="off">
+          <div class="lib-form-grid">
+            <div class="lib-field">
+              <label for="ai-provider">Provider</label>
+              <select id="ai-provider" name="provider">
+                <option value="gemini" ${!isCompat ? 'selected' : ''}>Google Gemini API</option>
+                <option value="openaiCompat" ${isCompat ? 'selected' : ''}>OpenAI-compatible (OpenAI / DeepSeek / Ollama)</option>
+              </select>
+            </div>
+            <div class="lib-field">
+              <label for="ai-model">Model name</label>
+              <input id="ai-model" name="model" type="text" required value="${esc(cfg.model || 'gemini-2.5-flash')}" placeholder="e.g. gemini-2.5-flash or deepseek-chat" />
+            </div>
+          </div>
+          <div class="lib-field" id="ai-baseurl-wrap" ${isCompat ? '' : 'hidden'}>
+            <label for="ai-baseurl">Base URL</label>
+            <input id="ai-baseurl" name="baseUrl" type="url" value="${esc(cfg.baseUrl || 'https://api.openai.com/v1')}" placeholder="https://api.openai.com/v1" />
+          </div>
+          <div class="lib-field">
+            <label for="ai-apikey">API Key ${cfg.keySet ? `<span class="optional">(saved: ${esc(cfg.keyHint)}${cfg.fromEnv ? ' via env' : ''})</span>` : ''}</label>
+            ${cfg.localhostAllowed
+              ? `<input id="ai-apikey" name="apiKey" type="password" placeholder="${cfg.keySet ? 'Leave blank to keep saved key' : 'Paste API key (stored locally in data/ai-settings.json)'}" />`
+              : `<p class="muted">For security over school Wi-Fi, API keys can only be entered or changed on the host Mac/PC itself (<code>http://127.0.0.1</code>).</p>`}
+          </div>
+          <div class="lib-form-grid">
+            <div class="lib-field">
+              <label for="ai-cap">Daily call limit</label>
+              <input id="ai-cap" name="dailyCallCap" type="number" min="1" max="1000" value="${Number(cfg.dailyCallCap || 100)}" />
+            </div>
+            <div class="lib-field">
+              <label>Today's usage</label>
+              <p class="muted" style="margin:8px 0 0">${cfg.usage?.calls || 0} / ${cfg.dailyCallCap || 100} calls · ${Math.round(((cfg.usage?.inputTokens || 0) + (cfg.usage?.outputTokens || 0)) / 1000)}k tokens</p>
+            </div>
+          </div>
+          <div class="lib-modal-actions">
+            ${cfg.keySet && cfg.localhostAllowed ? `<button class="btn btn-ghost btn-small" type="button" data-lib-action="ai-clear-key">Clear key</button>` : ''}
+            <button class="btn btn-soft" type="button" data-lib-action="ai-test" ${overlay.testing ? 'disabled' : ''}>${overlay.testing ? 'Testing…' : 'Test connection'}</button>
+            <button class="btn btn-primary" type="submit" ${overlay.saving ? 'disabled' : ''}>${overlay.saving ? 'Saving…' : 'Save AI settings'}</button>
+          </div>
+        </form>
+      </div>`;
+  }
+
+  function aiFixOverlay(overlay = {}) {
+    const material = materialById(overlay.materialId);
+    if (!material) return '';
+    const isSingle = Boolean(overlay.exerciseId);
+    const exIdx = isSingle ? (material.content?.exercises || []).findIndex((e) => e.id === overlay.exerciseId) : -1;
+    const exercise = exIdx >= 0 ? material.content.exercises[exIdx] : null;
+    const chips = isSingle
+      ? [
+          'Check and fix the answer key',
+          'Make this question slightly easier',
+          'Fix any spelling or grammar typo',
+          'Convert Chinese support to Hong Kong Traditional Chinese (繁體中文)',
+          'Add acceptable alternative answers separated by |',
+          'Write a clearer English hint and explanation',
+        ]
+      : [
+          'Convert all Chinese support notes to Hong Kong Traditional Chinese (繁體中文)',
+          'Add 3 more Tier 3 Challenge questions',
+          'Check all answer keys and fix any mistakes',
+          'Simplify English hints so Year 8 learners can follow easily',
+        ];
+    const prop = overlay.proposal || null;
+    return `
+      <div class="lib-modal" role="dialog" aria-modal="true" aria-labelledby="lib-aifix-title" data-lib-stop>
+        ${modalHead(isSingle ? `Question Q${exIdx + 1}` : 'Whole lesson', isSingle ? `Fix Q${exIdx + 1} with AI` : `Improve “${material.title}” with AI`, 'AI proposes minimal edits for you to review side by side. Nothing changes until you click Apply, and you can Undo in one click.')}
+        ${exercise ? `<div class="lib-aifix-context"><strong>Q${exIdx + 1} (${esc(exercise.kind)}):</strong> ${esc(exercise.prompt)}</div>` : ''}
+        ${overlay.error ? `<div class="form-error" role="alert">${esc(overlay.error)}</div>` : ''}
+        <form id="lib-aifix-form" class="lib-form">
+          <div class="lib-quick-chips">
+            ${chips.map((text) => `<button class="lib-quick-chip" type="button" data-lib-action="ai-chip" data-text="${esc(text)}">${esc(text)}</button>`).join('')}
+          </div>
+          <div class="lib-field">
+            <label for="lib-aifix-instruction">What would you like to fix or improve?</label>
+            <textarea id="lib-aifix-instruction" name="instruction" rows="3" required placeholder="e.g. Fix the typo in option B and convert Chinese support to 繁體中文">${esc(overlay.instruction || '')}</textarea>
+          </div>
+          <div class="lib-modal-actions">
+            <button class="btn btn-ghost" type="button" data-lib-action="close-overlay">Cancel</button>
+            <button class="btn btn-primary" type="submit" ${overlay.busy ? 'disabled' : ''}>${icon('sparkle')} ${overlay.busy === 'propose' ? 'Generating preview…' : (prop ? 'Re-generate proposal' : 'Preview AI changes')}</button>
+          </div>
+        </form>
+        ${prop ? `
+          <div class="lib-diff-panel">
+            <div class="lib-diff-head">
+              <strong>Proposed changes: ${esc(prop.summary)}</strong>
+              ${prop.impact?.answersRegraded ? `<span class="lib-cn-flag">Will re-mark ${prop.impact.answersRegraded} student answer(s)</span>` : ''}
+            </div>
+            ${prop.teacherNote ? `<p class="lib-cn-preview-note"><strong>AI note:</strong> ${esc(prop.teacherNote)}</p>` : ''}
+            ${prop.validation?.errors?.length ? `<div class="form-error">${prop.validation.errors.map((e) => esc(e.message)).join(' · ')}</div>` : ''}
+            <div class="lib-diff-list">
+              ${(prop.ops || []).map((op, idx) => {
+                const relatedDiffs = (prop.diff || []).filter((d) => d.targetId === op.id || op.op === 'addExercise' || op.op === 'updateMeta');
+                return `
+                  <label class="lib-diff-item">
+                    <input type="checkbox" data-ai-op-idx="${idx}" checked />
+                    <div class="lib-diff-body">
+                      <strong>${esc(op.op)} ${op.id ? `(${esc(op.id.slice(0, 12))})` : ''}</strong>
+                      ${op.set ? Object.entries(op.set).map(([field, val]) => {
+                        const match = relatedDiffs.find((d) => d.field === field);
+                        const beforeStr = match ? (match.beforeText ?? (typeof match.before === 'object' ? JSON.stringify(match.before) : String(match.before ?? '—'))) : null;
+                        const afterStr = match ? (match.afterText ?? (typeof match.after === 'object' ? JSON.stringify(match.after) : String(match.after ?? '—'))) : (typeof val === 'object' ? JSON.stringify(val) : String(val));
+                        return `<div class="lib-diff-row"><span class="lib-diff-field">${esc(field)}</span>${beforeStr !== null ? `<del>${esc(beforeStr)}</del><span class="lib-diff-arrow">→</span>` : ''}<ins>${esc(afterStr)}</ins></div>`;
+                      }).join('') : op.exercise ? `<div class="lib-diff-row"><ins>+ [${esc(op.exercise.kind)} T${op.exercise.tier || '?'}] ${esc(op.exercise.prompt)}</ins></div>` : `<div class="lib-diff-row"><del>Remove question</del></div>`}
+                    </div>
+                  </label>`;
+              }).join('')}
+            </div>
+            <div class="lib-modal-actions">
+              <button class="btn btn-primary" type="button" data-lib-action="ai-apply-proposal" ${overlay.busy ? 'disabled' : ''}>${icon('check')} ${overlay.busy === 'apply' ? 'Applying…' : 'Apply selected changes'}</button>
+            </div>
+          </div>` : ''}
+      </div>`;
+  }
+
+  function historyOverlay(overlay = {}) {
+    const material = materialById(overlay.materialId);
+    const list = overlay.history || [];
+    return `
+      <div class="lib-modal lib-modal-small" role="dialog" aria-modal="true" aria-labelledby="lib-history-title" data-lib-stop>
+        ${modalHead('Version history', material ? material.title : 'Lesson history', `Current version: v${overlay.currentRev || material?.rev || 1}. Restoring any older version automatically saves a snapshot first, so you can always undo.`)}
+        ${overlay.loading ? '<p class="muted">Loading history…</p>' : list.length ? `
+          <div class="lib-history-list">
+            ${list.map((entry) => `
+              <div class="lib-history-row">
+                <div>
+                  <strong>v${entry.rev} · ${esc(entry.summary || entry.reason || 'Saved version')}</strong>
+                  <p class="muted">${esc(entry.actor?.name || 'Teacher')} · ${esc(new Date(entry.at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))}</p>
+                </div>
+                <button class="btn btn-soft btn-small" type="button" data-lib-action="restore-rev" data-id="${esc(overlay.materialId)}" data-rev="${entry.rev}">Restore</button>
+              </div>`).join('')}
+          </div>` : '<p class="muted">No earlier snapshots saved yet. Snapshots are created automatically whenever you edit or AI-fix this lesson.</p>'}
+        <div class="lib-modal-actions">
+          <button class="btn btn-ghost" type="button" data-lib-action="close-overlay">Close</button>
+        </div>
+      </div>`;
+  }
+
+  function reportOverlay(overlay = {}) {
+    return `
+      <div class="lib-modal lib-modal-small" role="dialog" aria-modal="true" aria-labelledby="lib-report-title" data-lib-stop>
+        ${modalHead('Help improve this question', 'Flag a problem', 'Tell your teacher if something looks wrong or confusing. This will not affect your score.')}
+        <form id="lib-report-form" class="lib-form" data-ex-id="${esc(overlay.exerciseId || '')}">
+          <fieldset class="lib-assign-field">
+            <legend>What seems wrong?</legend>
+            <label class="lib-radio"><input type="radio" name="reason" value="wrong_answer" checked /> The answer key seems wrong</label>
+            <label class="lib-radio"><input type="radio" name="reason" value="typo" /> Spelling or grammar typo</label>
+            <label class="lib-radio"><input type="radio" name="reason" value="confusing" /> Question is confusing</label>
+            <label class="lib-radio"><input type="radio" name="reason" value="cn_wrong" /> Chinese help note has an issue</label>
+          </fieldset>
+          <div class="lib-field">
+            <label for="lib-report-note">Short note <span class="optional">(optional, max 140 chars)</span></label>
+            <input id="lib-report-note" name="note" type="text" maxlength="140" placeholder="e.g. Option B should also be accepted" />
+          </div>
+          <div class="lib-modal-actions">
+            <button class="btn btn-ghost" type="button" data-lib-action="close-overlay">Cancel</button>
+            <button class="btn btn-primary" type="submit">Send to teacher</button>
           </div>
         </form>
       </div>`;
@@ -1549,7 +1853,7 @@ export function createLibraryUI(deps) {
               <div class="lib-section-heading"><div><p class="eyebrow">Preview</p><h2>Questions</h2><p>Correct answers are marked for the teacher.</p></div></div>
               ${(material.content.exercises || []).map((exercise, index) => `
                 <article class="lib-exercise is-preview">
-                  <div class="lib-exercise-top"><span class="lib-exercise-number">${index + 1}</span>${TIER_META[Number(exercise.tier)] ? `<span class="lib-tier-badge ${TIER_META[Number(exercise.tier)].className}">${esc(TIER_META[Number(exercise.tier)].label)}</span>` : ''}<span class="lib-exercise-kind">${EXERCISE_LABELS[exercise.kind] || 'Question'}</span></div>
+                  <div class="lib-exercise-top"><span class="lib-exercise-number">${index + 1}</span>${TIER_META[Number(exercise.tier)] ? `<span class="lib-tier-badge ${TIER_META[Number(exercise.tier)].className}">${esc(TIER_META[Number(exercise.tier)].label)}</span>` : ''}<span class="lib-exercise-kind">${EXERCISE_LABELS[exercise.kind] || 'Question'}</span>${view.teacher.aiSettings?.configured ? `<button class="lib-cn-toggle" type="button" data-lib-action="open-ai-fix" data-id="${esc(material.id)}" data-ex-id="${esc(exercise.id)}">✨ Fix</button>` : ''}</div>
                   <h3>${esc(exercise.prompt)}</h3>
                   ${exercise.zhSupport ? `<p class="lib-cn-preview-note"><strong>中文辅助 (hidden by default):</strong> ${esc(exercise.zhSupport)}</p>` : ''}
                   ${exercise.kind === 'choice' ? `<div class="lib-option-grid">${(exercise.options || []).map((option, optionIndex) => `<div class="lib-option${optionIndex === Number(exercise.answer) ? ' is-correct' : ''}"><span class="lib-option-letter">${String.fromCharCode(65 + optionIndex)}</span><span>${esc(option)}</span>${optionIndex === Number(exercise.answer) ? `<span class="lib-option-mark">${icon('check')}</span>` : ''}</div>`).join('')}</div>` : `<div class="lib-preview-answer"><strong>${exercise.kind === 'fill' ? 'Answer' : 'Sample answer'}:</strong> ${esc(exercise.answer)}</div>`}
@@ -1559,6 +1863,8 @@ export function createLibraryUI(deps) {
         </div>
         <div class="lib-preview-footer">
           <button class="btn btn-ghost" type="button" data-lib-action="close-overlay">Close preview</button>
+          <button class="btn btn-ghost" type="button" data-lib-action="open-history" data-id="${esc(material.id)}">${icon('clock')} History</button>
+          ${view.teacher.aiSettings?.configured ? `<button class="btn btn-soft" type="button" data-lib-action="open-ai-fix" data-id="${esc(material.id)}">${icon('sparkle')} Improve with AI</button>` : ''}
           <button class="btn btn-primary" type="button" data-lib-action="edit-material" data-id="${esc(material.id)}">${icon('edit')} Edit this material</button>
         </div>
       </div>`;
@@ -1787,6 +2093,7 @@ export function createLibraryUI(deps) {
       status: material.status,
       assign: material.assign,
       content: material.content,
+      baseRev: material.rev || 1,
     };
     try {
       const result = await api(material.id
@@ -1919,7 +2226,66 @@ export function createLibraryUI(deps) {
         openOverlay({ type: 'upload', bulk: true });
         break;
       case 'import-markdown':
-        openOverlay({ type: 'import-markdown' });
+        openOverlay({ type: 'import-markdown', status: 'draft', replaceExisting: false });
+        break;
+      case 'ai-settings':
+        openAiSettingsModal();
+        break;
+      case 'ai-clear-key':
+        saveAiSettingsPayload({ clearKey: true });
+        break;
+      case 'ai-test':
+        testAiSettingsConnection();
+        break;
+      case 'open-ai-fix':
+        openOverlay({
+          type: 'ai-fix',
+          materialId: id,
+          exerciseId: element.dataset.exId || null,
+          reportId: element.dataset.reportId || null,
+          instruction: element.dataset.preset || '',
+          proposal: null,
+          error: '',
+          busy: '',
+        });
+        break;
+      case 'ai-chip': {
+        const text = element.dataset.text || '';
+        const box = document.querySelector('#lib-aifix-instruction');
+        if (box) { box.value = text; box.focus(); }
+        if (view.overlay?.type === 'ai-fix') view.overlay.instruction = text;
+        break;
+      }
+      case 'ai-apply-proposal':
+        applyAiProposal();
+        break;
+      case 'open-history':
+        openHistoryModal(id);
+        break;
+      case 'restore-rev':
+        restoreMaterialRevision(id, Number(element.dataset.rev));
+        break;
+      case 'undo-commit':
+        restoreMaterialRevision(id, Number(element.dataset.rev));
+        break;
+      case 'dismiss-undo':
+        view.teacher.undoBanner = null;
+        rerender({ keepScroll: true });
+        break;
+      case 'open-report':
+        openOverlay({ type: 'report', exerciseId: element.dataset.exId || '' });
+        break;
+      case 'resolve-report':
+        resolveStudentReport(id);
+        break;
+      case 'dryrun-markdown':
+        runMarkdownDryRun();
+        break;
+      case 'copy-repair-prompt':
+        copyRepairPromptForLesson(Number(element.dataset.idx));
+        break;
+      case 'ai-repair-lesson':
+        aiRepairFlaggedLesson(Number(element.dataset.idx));
         break;
       case 'new-folder':
         openOverlay({ type: 'folder' });
@@ -2121,6 +2487,12 @@ export function createLibraryUI(deps) {
       renderUploadList(target.files);
       return;
     }
+    if (target.id === 'ai-provider') {
+      const wrap = document.querySelector('#ai-baseurl-wrap');
+      if (wrap) wrap.hidden = target.value !== 'openaiCompat';
+      if (view.overlay?.type === 'ai-settings') view.overlay.provider = target.value;
+      return;
+    }
     if (target.name === 'assignMode') {
       const form = target.closest('form');
       const picker = form?.querySelector('[data-lib-student-picker]');
@@ -2152,6 +2524,15 @@ export function createLibraryUI(deps) {
     } else if (form.id === 'lib-import-md-form') {
       event.preventDefault();
       submitImportMarkdown(form);
+    } else if (form.id === 'lib-ai-settings-form') {
+      event.preventDefault();
+      submitAiSettingsForm(form);
+    } else if (form.id === 'lib-aifix-form') {
+      event.preventDefault();
+      submitAiProposeForm(form);
+    } else if (form.id === 'lib-report-form') {
+      event.preventDefault();
+      submitStudentReportForm(form);
     } else if (form.id === 'lib-assign-form') {
       event.preventDefault();
       submitAssign(form);
@@ -2259,26 +2640,112 @@ export function createLibraryUI(deps) {
     }
   }
 
-  async function submitImportMarkdown(form) {
+  function readImportMarkdownForm(form) {
     const markdown = String(form.elements.namedItem('markdown')?.value || '').trim();
-    const errorBox = form.querySelector('#lib-md-error');
-    const submit = form.querySelector('#lib-md-submit');
-    if (!markdown) {
-      if (errorBox) { errorBox.hidden = false; errorBox.textContent = 'Please paste Markdown content first.'; }
-      return;
-    }
-    if (errorBox) errorBox.hidden = true;
-    if (submit) { submit.disabled = true; submit.innerHTML = '<span class="button-spinner"></span> Importing…'; }
     const mode = form.querySelector('input[name="assignMode"]:checked')?.value || 'class';
     const studentIds = [...form.querySelectorAll('input[name="studentIds"]:checked')].map((input) => input.value);
     const classCodes = [...form.querySelectorAll('input[name="classCodes"]:checked')].map((input) => input.value);
-    const payload = {
+    return {
       markdown,
       folderId: form.elements.namedItem('folderId')?.value || null,
-      status: form.elements.namedItem('status')?.value || 'published',
+      status: form.elements.namedItem('status')?.value || 'draft',
       replaceExisting: Boolean(form.querySelector('input[name="replaceExisting"]')?.checked),
+      assignMode: mode,
+      studentIds,
+      classCodes,
       assign: { mode, studentIds, classCodes },
     };
+  }
+
+  async function runMarkdownDryRun() {
+    const form = document.querySelector('#lib-import-md-form');
+    if (!form || view.overlay?.type !== 'import-markdown') return;
+    const data = readImportMarkdownForm(form);
+    Object.assign(view.overlay, data, { error: '', busy: 'dry' });
+    if (!data.markdown) {
+      view.overlay.busy = '';
+      view.overlay.error = 'Please paste Markdown content first.';
+      renderLibraryOverlay();
+      return;
+    }
+    renderLibraryOverlay();
+    try {
+      const result = await api('/api/teacher/library/import-markdown?dryRun=1', {
+        method: 'POST',
+        ...teacherAuthOptions(),
+        body: { ...data, dryRun: true },
+      });
+      view.overlay.dryRunResult = result;
+      view.overlay.busy = '';
+      renderLibraryOverlay();
+    } catch (error) {
+      view.overlay.busy = '';
+      view.overlay.error = error.message || 'Could not check Markdown.';
+      renderLibraryOverlay();
+    }
+  }
+
+  async function copyRepairPromptForLesson(idx) {
+    const preview = view.overlay?.dryRunResult?.previews?.[idx];
+    if (!preview) return;
+    try {
+      const res = await api('/api/teacher/ai/copy-repair-prompt', {
+        method: 'POST',
+        ...teacherAuthOptions(),
+        body: { rawMarkdown: preview.rawChunk || view.overlay.markdown, diagnostics: [...(preview.validation?.errors || []), ...(preview.validation?.warnings || []), ...(preview.diagnostics || [])] },
+      });
+      await navigator.clipboard?.writeText(res.prompt).catch(() => {});
+      toast('Repair prompt copied! Paste it into Gemini or NotebookLM.');
+    } catch (error) {
+      toast(error.message || 'Could not build repair prompt.', 'error');
+    }
+  }
+
+  async function aiRepairFlaggedLesson(idx) {
+    const preview = view.overlay?.dryRunResult?.previews?.[idx];
+    if (!preview || !view.overlay) return;
+    view.overlay.repairingIdx = idx;
+    view.overlay.error = '';
+    renderLibraryOverlay();
+    try {
+      const res = await api('/api/teacher/ai/repair-markdown', {
+        method: 'POST',
+        ...teacherAuthOptions(),
+        body: {
+          rawMarkdown: preview.rawChunk || view.overlay.markdown,
+          diagnostics: [...(preview.validation?.errors || []), ...(preview.validation?.warnings || []), ...(preview.diagnostics || [])],
+          expectedQuestionCount: preview.exerciseCount || 0,
+        },
+      });
+      // Save the repaired single lesson cleanly as draft so teacher can inspect it
+      const created = await api('/api/teacher/library/materials', {
+        method: 'POST',
+        ...teacherAuthOptions(),
+        body: {
+          ...res.lesson,
+          folderId: view.overlay.folderId || null,
+          status: 'draft',
+          assign: view.overlay.assign || { mode: 'class', studentIds: [], classCodes: [] },
+        },
+      });
+      view.overlay.repairingIdx = -1;
+      closeOverlay();
+      toast(`Repaired “${created.material.title}” and saved as a Draft for your review!`);
+      await reloadTeacher();
+    } catch (error) {
+      view.overlay.repairingIdx = -1;
+      view.overlay.error = error.message || 'AI repair failed.';
+      renderLibraryOverlay();
+    }
+  }
+
+  async function submitImportMarkdown(form) {
+    const payload = readImportMarkdownForm(form);
+    if (!payload.markdown) {
+      if (view.overlay) { view.overlay.error = 'Please paste Markdown content first.'; renderLibraryOverlay(); }
+      return;
+    }
+    if (view.overlay) { Object.assign(view.overlay, payload, { busy: 'commit', error: '' }); renderLibraryOverlay(); }
     try {
       const data = await api('/api/teacher/library/import-markdown', {
         method: 'POST',
@@ -2286,12 +2753,228 @@ export function createLibraryUI(deps) {
         body: payload,
       });
       closeOverlay();
-      toast(`Imported ${data.count} lesson${data.count === 1 ? '' : 's'}!`);
+      const extra = data.forcedDraft?.length ? ` (${data.forcedDraft.length} kept as draft due to missing answers)` : '';
+      toast(`Imported ${data.count} lesson${data.count === 1 ? '' : 's'}!${extra}`);
       await reloadTeacher();
     } catch (error) {
-      if (submit) { submit.disabled = false; submit.innerHTML = `${icon('check')} Import lessons`; }
-      if (errorBox) { errorBox.hidden = false; errorBox.textContent = error.message || 'Could not import Markdown.'; }
-      else toast(error.message || 'Could not import Markdown.', 'error');
+      if (view.overlay) {
+        view.overlay.busy = '';
+        view.overlay.error = error.message || 'Could not import Markdown.';
+        renderLibraryOverlay();
+      } else {
+        toast(error.message || 'Could not import Markdown.', 'error');
+      }
+    }
+  }
+
+  async function openAiSettingsModal() {
+    openOverlay({ type: 'ai-settings', settings: view.teacher.aiSettings, error: '', statusMsg: '' });
+    try {
+      const fresh = await api('/api/teacher/ai/settings', teacherAuthOptions());
+      view.teacher.aiSettings = fresh;
+      if (view.overlay?.type === 'ai-settings') {
+        view.overlay.settings = fresh;
+        renderLibraryOverlay();
+      }
+    } catch (error) {
+      if (view.overlay?.type === 'ai-settings') {
+        view.overlay.error = error.message || 'Could not load AI settings.';
+        renderLibraryOverlay();
+      }
+    }
+  }
+
+  async function saveAiSettingsPayload(patch) {
+    if (view.overlay?.type === 'ai-settings') { view.overlay.saving = true; view.overlay.error = ''; view.overlay.statusMsg = ''; renderLibraryOverlay(); }
+    try {
+      const res = await api('/api/teacher/ai/settings', { method: 'PUT', ...teacherAuthOptions(), body: patch });
+      view.teacher.aiSettings = res.settings;
+      if (view.overlay?.type === 'ai-settings') {
+        view.overlay.saving = false;
+        view.overlay.settings = res.settings;
+        view.overlay.statusMsg = 'AI settings saved.';
+        renderLibraryOverlay();
+      }
+      rerender({ keepScroll: true });
+    } catch (error) {
+      if (view.overlay?.type === 'ai-settings') {
+        view.overlay.saving = false;
+        view.overlay.error = error.message || 'Could not save AI settings.';
+        renderLibraryOverlay();
+      }
+    }
+  }
+
+  function submitAiSettingsForm(form) {
+    const fd = new FormData(form);
+    const payload = {
+      provider: String(fd.get('provider') || 'gemini'),
+      model: String(fd.get('model') || '').trim(),
+      baseUrl: String(fd.get('baseUrl') || '').trim(),
+      dailyCallCap: Number(fd.get('dailyCallCap') || 100),
+    };
+    const keyVal = String(fd.get('apiKey') || '').trim();
+    if (keyVal) payload.apiKey = keyVal;
+    saveAiSettingsPayload(payload);
+  }
+
+  async function testAiSettingsConnection() {
+    if (view.overlay?.type === 'ai-settings') { view.overlay.testing = true; view.overlay.error = ''; view.overlay.statusMsg = ''; renderLibraryOverlay(); }
+    try {
+      const res = await api('/api/teacher/ai/test', { method: 'POST', ...teacherAuthOptions(), body: {} });
+      if (view.overlay?.type === 'ai-settings') {
+        view.overlay.testing = false;
+        view.overlay.statusMsg = `Connected to ${res.provider} (${res.model}) in ${res.latencyMs}ms!`;
+        if (res.usage && view.overlay.settings) view.overlay.settings.usage = res.usage;
+        renderLibraryOverlay();
+      }
+    } catch (error) {
+      if (view.overlay?.type === 'ai-settings') {
+        view.overlay.testing = false;
+        view.overlay.error = error.message || 'Connection test failed.';
+        renderLibraryOverlay();
+      }
+    }
+  }
+
+  async function submitAiProposeForm(form) {
+    if (view.overlay?.type !== 'ai-fix') return;
+    const instruction = String(new FormData(form).get('instruction') || '').trim();
+    const material = materialById(view.overlay.materialId);
+    if (!instruction || !material) return;
+    view.overlay.instruction = instruction;
+    view.overlay.busy = 'propose';
+    view.overlay.error = '';
+    renderLibraryOverlay();
+    try {
+      const scope = view.overlay.exerciseId ? { exerciseIds: [view.overlay.exerciseId] } : 'lesson';
+      const prop = await api('/api/teacher/ai/propose', {
+        method: 'POST',
+        ...teacherAuthOptions(),
+        body: {
+          materialId: material.id,
+          scope,
+          instruction,
+          baseRev: material.rev || 1,
+          reportId: view.overlay.reportId || undefined,
+        },
+      });
+      view.overlay.proposal = prop;
+      view.overlay.busy = '';
+      renderLibraryOverlay();
+    } catch (error) {
+      view.overlay.busy = '';
+      view.overlay.error = error.message || 'Could not generate AI preview.';
+      renderLibraryOverlay();
+    }
+  }
+
+  async function applyAiProposal() {
+    const prop = view.overlay?.proposal;
+    if (!prop) return;
+    const checked = [...document.querySelectorAll('input[data-ai-op-idx]:checked')].map((el) => Number(el.dataset.aiOpIdx));
+    if (!checked.length) {
+      view.overlay.error = 'Select at least one change to apply.';
+      renderLibraryOverlay();
+      return;
+    }
+    view.overlay.busy = 'apply';
+    view.overlay.error = '';
+    renderLibraryOverlay();
+    try {
+      const res = await api('/api/teacher/ai/apply', {
+        method: 'POST',
+        ...teacherAuthOptions(),
+        body: {
+          proposalId: prop.proposalId,
+          selectedOpIndexes: checked,
+          reportId: view.overlay.reportId || undefined,
+        },
+      });
+      view.teacher.undoBanner = {
+        materialId: res.material.id,
+        previousRev: res.previousRev,
+        message: `Applied AI changes to “${res.material.title}”`,
+        regradedCount: res.regradedCount || 0,
+      };
+      if (view.editor.material?.id === res.material.id) {
+        view.editor.material = structuredClone(res.material);
+      }
+      closeOverlay();
+      toast('Changes applied! You can Undo anytime from the banner or History.');
+      await reloadTeacher();
+    } catch (error) {
+      view.overlay.busy = '';
+      view.overlay.error = error.message || 'Could not apply changes.';
+      renderLibraryOverlay();
+    }
+  }
+
+  async function openHistoryModal(materialId) {
+    openOverlay({ type: 'history', materialId, loading: true, history: [] });
+    try {
+      const res = await api(`/api/teacher/library/materials/${encodeURIComponent(materialId)}/history`, teacherAuthOptions());
+      if (view.overlay?.type === 'history') {
+        view.overlay.loading = false;
+        view.overlay.currentRev = res.currentRev;
+        view.overlay.history = res.history || [];
+        renderLibraryOverlay();
+      }
+    } catch (error) {
+      closeOverlay();
+      toast(error.message || 'Could not load version history.', 'error');
+    }
+  }
+
+  async function restoreMaterialRevision(materialId, rev) {
+    try {
+      const res = await api(`/api/teacher/library/materials/${encodeURIComponent(materialId)}/restore`, {
+        method: 'POST',
+        ...teacherAuthOptions(),
+        body: { rev },
+      });
+      view.teacher.undoBanner = null;
+      if (view.editor.material?.id === materialId) {
+        view.editor.material = structuredClone(res.material);
+      }
+      closeOverlay();
+      toast(`Restored v${rev}${res.regradedCount ? ` (re-marked ${res.regradedCount} answers)` : ''}.`);
+      await reloadTeacher();
+    } catch (error) {
+      toast(error.message || 'Could not restore version.', 'error');
+    }
+  }
+
+  async function submitStudentReportForm(form) {
+    if (!state.student || !state.token || !view.student.materialId) return;
+    const fd = new FormData(form);
+    const exerciseId = form.dataset.exId || '';
+    const reason = String(fd.get('reason') || 'wrong_answer');
+    const note = String(fd.get('note') || '').trim();
+    try {
+      await api(`/api/library/materials/${encodeURIComponent(view.student.materialId)}/report`, {
+        method: 'POST',
+        token: state.token,
+        body: { exerciseId, reason, note },
+      });
+      closeOverlay();
+      toast('Thanks! Your teacher has been notified.');
+    } catch (error) {
+      toast(error.message || 'Could not send report.', 'error');
+    }
+  }
+
+  async function resolveStudentReport(reportId) {
+    try {
+      await api(`/api/teacher/library/reports/${encodeURIComponent(reportId)}/resolve`, {
+        method: 'POST',
+        ...teacherAuthOptions(),
+        body: {},
+      });
+      toast('Report marked resolved.');
+      await reloadTeacher();
+    } catch (error) {
+      toast(error.message || 'Could not resolve report.', 'error');
     }
   }
 

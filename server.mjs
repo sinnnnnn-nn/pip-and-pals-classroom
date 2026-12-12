@@ -5,16 +5,28 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { COURSE } from './public/data.js';
-import { initLibrary, handleLibraryApi, handleLibraryFile, renameLibraryClassCode } from './library.mjs';
+import {
+  initLibrary,
+  handleLibraryApi,
+  handleLibraryFile,
+  renameLibraryClassCode,
+  getMaterialById,
+  commitMaterial,
+  computeMaterialImpact,
+  getReportById,
+  resolveReportById,
+} from './library.mjs';
 import {
   initTeachers,
   handleTeacherApi,
   isTeacherRequest,
+  teacherFromRequest,
   isPinEnabled,
   isSignupOpen,
   verifyTeacherPin,
   teacherAccountCount,
 } from './teachers.mjs';
+import { applyOps, validateLesson } from './lesson-schema.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -29,6 +41,7 @@ const ENV_TEACHER_PIN = process.env.TEACHER_PIN;
 const ENV_CLASS_CODE = process.env.CLASS_CODE;
 const ENV_CLASS_NAME = process.env.CLASS_NAME;
 const SIGNUP_POLICIES = new Set(['auto', 'open', 'locked']);
+const ZH_SCRIPTS = new Set(['zh-HK', 'zh-CN']);
 const DEFAULT_CLASSES = [
   { code: 'Y-8', name: 'Y-8' },
   { code: 'Y-9', name: 'Y-9' },
@@ -76,6 +89,7 @@ function defaultClassroomSettings() {
     pinEnabled: Boolean(pinRaw),
     teacherPin: pinRaw,
     signupPolicy: 'auto',
+    zhScript: 'zh-HK',
     updatedAt: new Date().toISOString(),
   };
 }
@@ -125,6 +139,7 @@ function loadClassroomSettings() {
           ? String(ENV_TEACHER_PIN).trim()
           : String(parsed.teacherPin ?? fallback.teacherPin).trim(),
         signupPolicy: SIGNUP_POLICIES.has(parsed.signupPolicy) ? parsed.signupPolicy : 'auto',
+        zhScript: ZH_SCRIPTS.has(parsed.zhScript) ? parsed.zhScript : 'zh-HK',
         updatedAt: parsed.updatedAt || new Date().toISOString(),
       };
       if (!merged.teacherPin) merged.pinEnabled = false;
@@ -252,6 +267,7 @@ function publicClassroomSettings() {
     signupPolicy: classroomSettings.signupPolicy,
     signupOpen: isSignupOpen(),
     teacherAccountCount: teacherAccountCount(),
+    zhScript: classroomSettings.zhScript || 'zh-HK',
     updatedAt: classroomSettings.updatedAt,
   };
 }
@@ -292,6 +308,7 @@ initLibrary({
   uploadsDir: UPLOADS_DIR,
   getStudents: () => store.students,
   getClasses: () => listClasses(),
+  getZhScript: () => classroomSettings.zhScript || 'zh-HK',
 });
 
 function uid(prefix = '') {
@@ -779,6 +796,11 @@ function updateClassroomSettings(body = {}) {
     return { status: 400, error: 'Invalid teacher sign-up policy.' };
   }
 
+  const nextZhScript = body.zhScript !== undefined ? String(body.zhScript) : (classroomSettings.zhScript || 'zh-HK');
+  if (!ZH_SCRIPTS.has(nextZhScript)) {
+    return { status: 400, error: 'Chinese script must be "zh-HK" (Traditional) or "zh-CN" (Simplified).' };
+  }
+
   const nextPinEnabled = body.pinEnabled !== undefined ? Boolean(body.pinEnabled) : classroomSettings.pinEnabled;
   const newPinRaw = body.newPin !== undefined ? String(body.newPin).trim() : '';
   let nextPin = classroomSettings.teacherPin;
@@ -810,6 +832,7 @@ function updateClassroomSettings(body = {}) {
     pinEnabled: nextPinEnabled,
     teacherPin: nextPin,
     signupPolicy: nextSignupPolicy,
+    zhScript: nextZhScript,
     updatedAt: new Date().toISOString(),
   };
   persistClassroomSettings(classroomSettings);
@@ -908,11 +931,141 @@ function checkTeacher(req, url) {
   return isTeacherRequest(req, url);
 }
 
+let aiStudioPromise = null;
+async function loadAiStudio() {
+  if (!aiStudioPromise) {
+    aiStudioPromise = import('./ai-studio.mjs').then((mod) => {
+      mod.initAiStudio({
+        dataDir: DATA_DIR,
+        getZhScript: () => classroomSettings.zhScript || 'zh-HK',
+      });
+      return mod;
+    });
+  }
+  return aiStudioPromise;
+}
+
+async function handleTeacherAiApi(req, res, url) {
+  const teacher = teacherFromRequest(req, url);
+  if (!teacher) return json(res, 401, { error: 'Teacher sign-in required.' });
+  const usingDefaultPin = Boolean(classroomSettings.pinEnabled && classroomSettings.teacherPin === DEFAULT_TEACHER_PIN);
+  if (teacher.authType === 'pin' && usingDefaultPin) {
+    return json(res, 403, {
+      error: 'AI tools are blocked while the default PIN (2468) is active. Sign in with your teacher account or change the PIN in Class settings first.',
+      code: 'DEFAULT_PIN_BLOCKED',
+    });
+  }
+
+  const ai = await loadAiStudio();
+  try {
+    if (req.method === 'GET' && url.pathname === '/api/teacher/ai/settings') {
+      return json(res, 200, ai.getPublicAiSettings(req));
+    }
+    if ((req.method === 'PUT' || req.method === 'POST') && url.pathname === '/api/teacher/ai/settings') {
+      const body = await readJson(req);
+      const updated = ai.updateAiSettings(body, { allowKeyChange: ai.isLocalhostRequest(req) });
+      return json(res, 200, { ok: true, settings: updated });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/teacher/ai/test') {
+      const result = await ai.testAiConnection();
+      return json(res, 200, result);
+    }
+    if (req.method === 'POST' && url.pathname === '/api/teacher/ai/copy-repair-prompt') {
+      const body = await readJson(req, 4_000_000);
+      const prompt = ai.buildCopyableRepairPrompt(body.rawMarkdown || '', body.diagnostics || [], classroomSettings.zhScript || 'zh-HK');
+      return json(res, 200, { ok: true, prompt });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/teacher/ai/repair-markdown') {
+      const body = await readJson(req, 4_000_000);
+      const result = await ai.repairMarkdownLesson({
+        rawMarkdown: body.rawMarkdown || '',
+        diagnostics: body.diagnostics || [],
+        expectedQuestionCount: Number(body.expectedQuestionCount || 0),
+        zhScript: classroomSettings.zhScript || 'zh-HK',
+      });
+      return json(res, 200, { ok: true, ...result });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/teacher/ai/propose') {
+      const body = await readJson(req, 2_000_000);
+      const material = getMaterialById(body.materialId);
+      if (!material) return json(res, 404, { error: 'Material not found.' });
+      if (body.baseRev != null && Number(body.baseRev) !== (material.rev || 1)) {
+        return json(res, 409, { error: 'This lesson changed in another tab. Reload and try again.', code: 'REV_CONFLICT', currentRev: material.rev || 1 });
+      }
+      const reportContext = body.reportId ? getReportById(body.reportId) : null;
+      const proposal = await ai.proposeLessonEdits({
+        material,
+        scope: body.scope || 'lesson',
+        instruction: body.instruction || '',
+        zhScript: classroomSettings.zhScript || 'zh-HK',
+        reportContext,
+        computeImpact: computeMaterialImpact,
+      });
+      return json(res, 200, { ok: true, ...proposal });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/teacher/ai/apply') {
+      const body = await readJson(req);
+      const prop = ai.getProposal(body.proposalId);
+      if (!prop) return json(res, 404, { error: 'This AI proposal expired or was already applied. Please generate it again.' });
+      const material = getMaterialById(prop.materialId);
+      if (!material) return json(res, 404, { error: 'Material not found.' });
+      if ((material.rev || 1) !== prop.baseRev) {
+        return json(res, 409, { error: 'This lesson was edited after the AI proposal was created. Please reload and re-run AI Fix.', code: 'REV_CONFLICT', currentRev: material.rev || 1 });
+      }
+      const selected = Array.isArray(body.selectedOpIndexes)
+        ? prop.ops.filter((_, idx) => body.selectedOpIndexes.includes(idx))
+        : prop.ops;
+      if (!selected.length) return json(res, 400, { error: 'Select at least one change to apply.' });
+      const applied = applyOps(material, selected);
+      if (!applied.ok) return json(res, 400, { error: applied.errors[0]?.message || 'Could not apply selected changes.' });
+      const validation = validateLesson(applied.next, { zhScript: classroomSettings.zhScript || 'zh-HK' });
+      if (applied.next.status === 'published' && !validation.ok) {
+        return json(res, 422, { error: 'Cannot apply because a published lesson would have invalid questions.', errors: validation.errors });
+      }
+      const previousRev = material.rev || 1;
+      const actor = { id: teacher.teacherId || teacher.id, name: teacher.displayName || 'Teacher' };
+      const committed = commitMaterial(material.id, applied.next, {
+        baseRev: prop.baseRev,
+        actor,
+        reason: 'ai-fix',
+        summary: prop.summary,
+      });
+      ai.deleteProposal(prop.proposalId);
+      const reportId = body.reportId || prop.reportId;
+      if (reportId && body.resolveReport !== false) {
+        resolveReportById(reportId, actor, prop.summary);
+      }
+      return json(res, 200, {
+        ok: true,
+        material: committed.material,
+        rev: committed.rev,
+        previousRev,
+        diff: committed.diff,
+        summary: committed.summary,
+        regradedCount: committed.regradedCount,
+        impact: committed.impact,
+        validation,
+      });
+    }
+    return json(res, 404, { error: 'AI endpoint not found.' });
+  } catch (error) {
+    const status = error.status || 500;
+    if (status >= 500) console.error(error);
+    return json(res, status, { error: error.message || 'AI request failed.', code: error.code || 'AI_ERROR' });
+  }
+}
+
 async function handleApi(req, res, url) {
   const parts = url.pathname.split('/').filter(Boolean);
 
   if (req.method === 'GET' && url.pathname === '/api/health') {
     return json(res, 200, { ok: true, class: currentClass(), classes: listClasses() });
+  }
+
+  // Lazy-loaded BYOK Teacher AI Studio (never loaded on student routes).
+  if (url.pathname.startsWith('/api/teacher/ai/')) {
+    await handleTeacherAiApi(req, res, url);
+    return;
   }
 
   // Custom material library APIs live in library.mjs so the NCE course,

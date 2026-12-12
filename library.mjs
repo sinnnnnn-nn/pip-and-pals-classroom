@@ -10,16 +10,28 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { COURSE } from './public/data.js';
-import { isTeacherRequest } from './teachers.mjs';
-import { parseMarkdownLessons } from './lesson-parser.mjs';
+import { isTeacherRequest, teacherFromRequest } from './teachers.mjs';
+import { parseMarkdownLessonsWithDiagnostics } from './lesson-parser.mjs';
+import {
+  MATERIAL_TYPES,
+  LEVELS,
+  normalizeContent,
+  validateLesson,
+  applyOps,
+  diffLessons,
+  summarizeDiff,
+  preserveExerciseIds,
+  isValidChoiceAnswer,
+} from './lesson-schema.mjs';
 
 const LIBRARY_VERSION = 1;
 const UNIT_IDS = new Set(COURSE.map((unit) => unit.id));
-const MATERIAL_TYPES = ['textbook', 'reading', 'vocab', 'grammar', 'exercise', 'audio', 'video', 'image', 'worksheet'];
-const LEVELS = ['A1', 'A2', 'B1', 'B2', 'C1'];
 const STATUSES = ['draft', 'published', 'archived'];
-const BLOCK_TYPES = ['heading', 'text', 'passage', 'vocab', 'grammar', 'note'];
-const EXERCISE_KINDS = ['choice', 'fill', 'qa'];
+const HISTORY_LIMIT = 30;
+const REPORT_REASONS = ['wrong_answer', 'typo', 'confusing', 'cn_wrong'];
+const MAX_REPORTS_PER_STUDENT_LESSON = 3;
+const ANOMALY_MIN_RESPONSES = 3;
+const ANOMALY_WRONG_SHARE = 0.4;
 const FOLDER_COLORS = ['sun', 'sky', 'rose', 'mint', 'lilac', 'peach'];
 const MAX_FILE_BYTES = 80 * 1024 * 1024;
 const MAX_TOTAL_UPLOAD = 200 * 1024 * 1024;
@@ -119,13 +131,112 @@ function uploadDir(materialId) {
   return path.join(CFG.uploadsDir, materialId);
 }
 
+function httpError(status, message, payload = undefined) {
+  const error = new Error(message);
+  error.status = status;
+  if (payload) error.payload = payload;
+  return error;
+}
+
+// mtime of library.json as we last wrote (or adopted) it. A different mtime
+// means something outside this process (import script, hand edit) changed it.
+let lastWrittenMtimeMs = null;
+
+function statMtime(target) {
+  try {
+    return fs.statSync(target).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 function persist() {
   library.updatedAt = nowIso();
   fs.mkdirSync(CFG.dataDir, { recursive: true });
   const target = dataFile();
+  // Last line of defence: never overwrite an external change without a copy.
+  const onDisk = statMtime(target);
+  if (lastWrittenMtimeMs !== null && onDisk !== null && onDisk !== lastWrittenMtimeMs) {
+    const backup = `${target}.external-${Date.now()}`;
+    try {
+      fs.copyFileSync(target, backup);
+      console.warn(`[library] data/library.json was changed outside the server. Saved that version as ${path.basename(backup)} before writing.`);
+    } catch (error) {
+      console.warn('[library] Could not back up externally changed library.json:', error.message);
+    }
+  }
   const tmp = target + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(library, null, 2));
   fs.renameSync(tmp, target);
+  lastWrittenMtimeMs = statMtime(target);
+}
+
+function backfillLibrary(parsed) {
+  parsed.version = LIBRARY_VERSION;
+  parsed.progress ||= {};
+  parsed.materials.forEach((material) => {
+    if (!Number.isInteger(material.rev) || material.rev < 1) material.rev = 1;
+  });
+  return parsed;
+}
+
+function entryActivity(entry) {
+  let latest = 0;
+  const bump = (iso) => {
+    const t = Date.parse(iso || '');
+    if (Number.isFinite(t) && t > latest) latest = t;
+  };
+  bump(entry?.lastOpenedAt);
+  bump(entry?.completedAt);
+  Object.values(entry?.answers || {}).forEach((answer) => bump(answer?.answeredAt));
+  return latest;
+}
+
+/** Merge learner progress: for each (student, material) keep the most recently active entry. */
+function mergeProgress(external, memory) {
+  const merged = structuredClone(external || {});
+  Object.entries(memory || {}).forEach(([studentId, byMaterial]) => {
+    merged[studentId] ||= {};
+    Object.entries(byMaterial || {}).forEach(([materialId, entry]) => {
+      const other = merged[studentId][materialId];
+      if (!other || entryActivity(entry) > entryActivity(other)) merged[studentId][materialId] = structuredClone(entry);
+    });
+  });
+  return merged;
+}
+
+/**
+ * If library.json was changed by another process since we last wrote it,
+ * adopt the file's folders/materials (keeping the newest learner progress from
+ * both sides) instead of silently overwriting it on the next save. The
+ * in-memory version is backed up first. Returns true when a reload happened.
+ */
+export function reloadIfChangedExternally() {
+  if (!library || lastWrittenMtimeMs === null) return false;
+  const target = dataFile();
+  const onDisk = statMtime(target);
+  if (onDisk === null || onDisk === lastWrittenMtimeMs) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
+  } catch {
+    return false; // Unreadable: keep memory; persist() will back the file up.
+  }
+  if (!parsed || !Array.isArray(parsed.folders) || !Array.isArray(parsed.materials)) return false;
+  const backup = `${target}.before-external-${Date.now()}`;
+  try {
+    fs.writeFileSync(backup, JSON.stringify(library, null, 2));
+  } catch {
+    // Best effort.
+  }
+  const adopted = backfillLibrary(parsed);
+  const before = JSON.stringify(adopted.progress);
+  adopted.progress = mergeProgress(adopted.progress, library.progress);
+  library = adopted;
+  lastWrittenMtimeMs = onDisk;
+  console.warn(`[library] Reloaded data/library.json after an outside change (previous server copy saved as ${path.basename(backup)}).`);
+  if (JSON.stringify(library.progress) !== before) persist();
+  return true;
 }
 
 function loadLibrary() {
@@ -133,9 +244,7 @@ function loadLibrary() {
   try {
     const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
     if (parsed && Array.isArray(parsed.folders) && Array.isArray(parsed.materials)) {
-      parsed.version = LIBRARY_VERSION;
-      parsed.progress ||= {};
-      return parsed;
+      return backfillLibrary(parsed);
     }
   } catch {
     // Missing or unreadable: start with the demo shelf. Keep a backup of a
@@ -157,11 +266,370 @@ export function initLibrary(config) {
     uploadsDir: config.uploadsDir || path.join(config.dataDir, 'uploads'),
     getStudents: config.getStudents || (() => []),
     getClasses: config.getClasses || (() => []),
+    getZhScript: config.getZhScript || (() => 'zh-HK'),
   };
   fs.mkdirSync(CFG.uploadsDir, { recursive: true });
+  lastWrittenMtimeMs = null;
+  reports = null;
   library = loadLibrary();
   persist();
   return library;
+}
+
+function zhScript() {
+  return CFG?.getZhScript?.() === 'zh-CN' ? 'zh-CN' : 'zh-HK';
+}
+
+/* ------------------------------------------------------------------ */
+/*  Version history (data/history/<materialId>.jsonl)                  */
+/* ------------------------------------------------------------------ */
+
+function historyFile(materialId) {
+  const safe = /^[A-Za-z0-9_-]{1,120}$/.test(materialId)
+    ? materialId
+    : `h_${crypto.createHash('sha256').update(String(materialId)).digest('hex').slice(0, 32)}`;
+  return path.join(CFG.dataDir, 'history', `${safe}.jsonl`);
+}
+
+function readHistory(materialId) {
+  let raw = '';
+  try {
+    raw = fs.readFileSync(historyFile(materialId), 'utf8');
+  } catch {
+    return [];
+  }
+  return raw.split('\n').filter(Boolean).map((line) => {
+    try {
+      return JSON.parse(line);
+    } catch {
+      return null;
+    }
+  }).filter(Boolean);
+}
+
+function appendHistory(materialId, entry) {
+  const file = historyFile(materialId);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let lines = [];
+  try {
+    lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  } catch {
+    // First snapshot for this material.
+  }
+  lines.push(JSON.stringify(entry));
+  const kept = lines.slice(-HISTORY_LIMIT);
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, kept.join('\n') + '\n');
+  fs.renameSync(tmp, file);
+}
+
+export function getMaterialHistory(materialId) {
+  return readHistory(materialId)
+    .map(({ material: _m, ...meta }) => meta)
+    .reverse();
+}
+
+export function getMaterialSnapshot(materialId, rev) {
+  const wanted = Number(rev);
+  const entries = readHistory(materialId);
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i].rev === wanted) return entries[i];
+  }
+  return null;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Commit: the single write path for lesson content                   */
+/* ------------------------------------------------------------------ */
+
+export function getMaterialById(id) {
+  const material = library?.materials.find((item) => item.id === id);
+  return material ? structuredClone(material) : null;
+}
+
+function progressForMaterial(materialId) {
+  const result = {};
+  Object.entries(library.progress || {}).forEach(([studentId, byMaterial]) => {
+    if (byMaterial?.[materialId]) result[studentId] = byMaterial[materialId];
+  });
+  return result;
+}
+
+function gradingChanged(before, after) {
+  if (!before) return true;
+  return before.kind !== after.kind
+    || JSON.stringify(before.answer ?? null) !== JSON.stringify(after.answer ?? null)
+    || JSON.stringify(before.options ?? null) !== JSON.stringify(after.options ?? null);
+}
+
+/**
+ * Walk every learner answer for this material against `next` and report (or,
+ * with apply=true, perform) re-marking. Answers to questions that no longer
+ * exist are left in place (so an undo brings them back) but no longer count.
+ */
+function walkImpact(oldMaterial, nextMaterial, { apply = false } = {}) {
+  const oldById = new Map((oldMaterial?.content?.exercises || []).map((exercise) => [exercise.id, exercise]));
+  const nextById = new Map((nextMaterial?.content?.exercises || []).map((exercise) => [exercise.id, exercise]));
+  let answersRegraded = 0;
+  let answersOrphaned = 0;
+  let correctnessChanged = 0;
+  let studentsAffected = 0;
+  Object.entries(progressForMaterial(nextMaterial.id)).forEach(([, entry]) => {
+    let touched = false;
+    Object.entries(entry.answers || {}).forEach(([exerciseId, answer]) => {
+      const exercise = nextById.get(exerciseId);
+      if (!exercise) {
+        if (oldById.has(exerciseId)) {
+          answersOrphaned += 1;
+          touched = true;
+        }
+        return;
+      }
+      if (!gradingChanged(oldById.get(exerciseId), exercise)) return;
+      const correct = gradeExercise(exercise, answer?.value);
+      answersRegraded += 1;
+      touched = true;
+      if ((answer?.correct ?? null) !== correct) correctnessChanged += 1;
+      if (apply) answer.correct = correct;
+    });
+    if (apply) computeProgress(entry, nextMaterial);
+    if (touched) studentsAffected += 1;
+  });
+  return { answersRegraded, answersOrphaned, studentsAffected, correctnessChanged };
+}
+
+/** Dry-run impact of replacing oldMaterial with nextMaterial on stored learner answers. */
+export function computeMaterialImpact(oldMaterial, nextMaterial) {
+  if (!oldMaterial || !nextMaterial) return { answersRegraded: 0, answersOrphaned: 0, studentsAffected: 0, correctnessChanged: 0 };
+  return walkImpact(oldMaterial, { ...nextMaterial, id: oldMaterial.id });
+}
+
+/**
+ * Replace a material's content/meta with `nextMaterial`:
+ *   1. 409 if baseRev is given and differs from the current rev,
+ *   2. append the current version to data/history/<id>.jsonl (last 30 kept),
+ *   3. re-mark stored learner answers for changed choice/fill questions,
+ *   4. bump rev and persist.
+ * id, createdAt, createdBy and attachments always come from the current version.
+ */
+export function commitMaterial(materialId, nextMaterial, { baseRev = null, actor = null, reason = 'edit', summary = '', skipPersist = false } = {}) {
+  const index = library.materials.findIndex((item) => item.id === materialId);
+  if (index < 0) throw httpError(404, 'Material not found.');
+  const current = library.materials[index];
+  const currentRev = Number.isInteger(current.rev) ? current.rev : 1;
+  if (baseRev !== null && baseRev !== undefined && Number(baseRev) !== currentRev) {
+    throw httpError(409, 'This lesson was changed somewhere else (another tab or teacher). Reload it to see the latest version, then try again.', {
+      code: 'REV_CONFLICT',
+      currentRev,
+      baseRev: Number(baseRev),
+    });
+  }
+  const at = nowIso();
+  const next = {
+    ...structuredClone(nextMaterial),
+    id: current.id,
+    createdAt: current.createdAt,
+    createdBy: current.createdBy,
+    attachments: current.attachments || [],
+    rev: currentRev + 1,
+    updatedAt: at,
+  };
+  const diff = diffLessons(current, next);
+  const finalSummary = cleanLine(summary, 300) || summarizeDiff(diff);
+  appendHistory(current.id, {
+    rev: currentRev,
+    at,
+    actor: actor || { id: 'system', name: 'System' },
+    reason: cleanLine(reason, 60) || 'edit',
+    summary: finalSummary,
+    replacedByRev: next.rev,
+    material: current,
+  });
+  const impact = walkImpact(current, next, { apply: true });
+  library.materials[index] = next;
+  if (!skipPersist) persist();
+  return { material: next, rev: next.rev, diff, summary: finalSummary, regradedCount: impact.answersRegraded, impact };
+}
+
+/* ------------------------------------------------------------------ */
+/*  Student issue reports (data/reports.json)                          */
+/* ------------------------------------------------------------------ */
+
+let reports = null;
+
+function reportsFile() {
+  return path.join(CFG.dataDir, 'reports.json');
+}
+
+function loadReports() {
+  if (reports) return reports;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(reportsFile(), 'utf8'));
+    if (parsed && Array.isArray(parsed.reports)) {
+      reports = parsed;
+      return reports;
+    }
+  } catch {
+    // First report.
+  }
+  reports = { version: 1, reports: [] };
+  return reports;
+}
+
+function persistReports() {
+  const target = reportsFile();
+  const tmp = `${target}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(reports, null, 2));
+  fs.renameSync(tmp, target);
+}
+
+function choiceLabel(exercise, value) {
+  if (exercise?.kind !== 'choice') return value ?? null;
+  const index = Number(value);
+  if (!Number.isInteger(index) || !exercise.options?.[index]) return value ?? null;
+  return `${String.fromCharCode(65 + index)} · ${exercise.options[index]}`;
+}
+
+function exerciseContext(material, exerciseId) {
+  const exercises = material?.content?.exercises || [];
+  const index = exercises.findIndex((exercise) => exercise.id === exerciseId);
+  if (index < 0) return { exerciseLabel: null, prompt: null, answerKey: null, exerciseMissing: true };
+  const exercise = exercises[index];
+  return {
+    exerciseLabel: `Q${index + 1}`,
+    kind: exercise.kind,
+    prompt: exercise.prompt,
+    options: exercise.kind === 'choice' ? exercise.options : undefined,
+    answerKey: exercise.kind === 'choice'
+      ? (isValidChoiceAnswer(exercise) ? choiceLabel(exercise, exercise.answer) : null)
+      : exercise.answer,
+    exerciseMissing: false,
+  };
+}
+
+/** Choice questions where ≥40% of ≥3 responses picked the same wrong option, plus invalid keys. */
+function computeAnomalies() {
+  const anomalies = [];
+  library.materials.forEach((material) => {
+    if (material.status === 'archived') return;
+    const progress = progressForMaterial(material.id);
+    (material.content?.exercises || []).forEach((exercise, index) => {
+      if (exercise.kind !== 'choice') return;
+      const base = {
+        materialId: material.id,
+        materialTitle: material.title,
+        materialRev: material.rev || 1,
+        exerciseId: exercise.id,
+        exerciseLabel: `Q${index + 1}`,
+        prompt: exercise.prompt,
+        options: exercise.options || [],
+        answer: isValidChoiceAnswer(exercise) ? exercise.answer : null,
+      };
+      if (!isValidChoiceAnswer(exercise)) {
+        if (material.status === 'published') anomalies.push({ type: 'invalid_answer_key', ...base, message: `${base.exerciseLabel} has no valid answer key.` });
+        return;
+      }
+      const counts = new Array((exercise.options || []).length).fill(0);
+      let responses = 0;
+      Object.values(progress).forEach((entry) => {
+        const value = Number(entry?.answers?.[exercise.id]?.value);
+        if (Number.isInteger(value) && value >= 0 && value < counts.length) {
+          counts[value] += 1;
+          responses += 1;
+        }
+      });
+      if (responses < ANOMALY_MIN_RESPONSES) return;
+      let suspect = -1;
+      counts.forEach((count, option) => {
+        if (option !== exercise.answer && (suspect < 0 || count > counts[suspect])) suspect = option;
+      });
+      if (suspect < 0) return;
+      const share = counts[suspect] / responses;
+      if (share >= ANOMALY_WRONG_SHARE) {
+        anomalies.push({
+          type: 'wrong_option_cluster',
+          ...base,
+          responses,
+          distribution: counts,
+          suspectOption: suspect,
+          suspectShare: Math.round(share * 100) / 100,
+          correctShare: Math.round((counts[exercise.answer] / responses) * 100) / 100,
+          message: `${Math.round(share * 100)}% of ${responses} learners chose ${String.fromCharCode(65 + suspect)} ("${exercise.options[suspect]}") but the key is ${String.fromCharCode(65 + exercise.answer)}. Check the answer key.`,
+        });
+      }
+    });
+  });
+  return anomalies;
+}
+
+function attentionPayload({ includeResolved = false } = {}) {
+  const store = loadReports();
+  const list = store.reports
+    .filter((report) => includeResolved || report.status === 'open')
+    .map((report) => {
+      const material = library.materials.find((item) => item.id === report.materialId);
+      return {
+        ...report,
+        materialTitle: material?.title || '(deleted material)',
+        materialRev: material?.rev || null,
+        ...exerciseContext(material, report.exerciseId),
+        studentAnswerText: material ? choiceLabel(material.content?.exercises?.find((e) => e.id === report.exerciseId), report.studentAnswer) : null,
+      };
+    })
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  const anomalies = computeAnomalies();
+  return {
+    reports: list,
+    anomalies,
+    summary: {
+      openReports: store.reports.filter((report) => report.status === 'open').length,
+      anomalies: anomalies.length,
+    },
+    generatedAt: nowIso(),
+  };
+}
+
+/** Fields an undo/restore brings back. Status, assignment and folder are left as they are now. */
+function pickRestorable(snapshotMaterial) {
+  return {
+    title: snapshotMaterial.title,
+    summary: snapshotMaterial.summary,
+    type: snapshotMaterial.type,
+    level: snapshotMaterial.level,
+    topic: snapshotMaterial.topic,
+    content: structuredClone(snapshotMaterial.content || { intro: '', blocks: [], exercises: [] }),
+  };
+}
+
+function publishBlockedPayload(validation) {
+  return {
+    error: 'This lesson has problems that must be fixed before it can be published. Save it as a draft or fix the items listed.',
+    code: 'PUBLISH_BLOCKED',
+    validation,
+  };
+}
+
+function actorFrom(req, url) {
+  const teacher = teacherFromRequest(req, url);
+  if (!teacher) return { id: 'unknown', name: 'Teacher' };
+  return { id: teacher.teacherId || teacher.id, name: teacher.displayName || 'Teacher' };
+}
+
+export function getReportById(reportId) {
+  const store = loadReports();
+  return store.reports.find((r) => r.id === reportId) || null;
+}
+
+export function resolveReportById(reportId, actor = null, resolutionNote = '') {
+  const store = loadReports();
+  const report = store.reports.find((r) => r.id === reportId);
+  if (!report) return null;
+  report.status = 'resolved';
+  report.resolvedAt = nowIso();
+  report.resolvedBy = actor || { id: 'teacher', name: 'Teacher' };
+  if (resolutionNote) report.resolutionNote = cleanLine(resolutionNote, 200);
+  persistReports();
+  return report;
 }
 
 export function renameLibraryClassCode(fromCode, toCode) {
@@ -216,6 +684,7 @@ function demoMaterial(spec) {
     createdBy: 'Teacher',
     createdAt: spec.createdAt || now,
     updatedAt: spec.updatedAt || now,
+    rev: 1,
     demo: true,
   };
 }
@@ -633,66 +1102,9 @@ function folderPayload(folder) {
   return { ...folder, materialCount: count };
 }
 
-function normalizeBlock(input, index) {
-  const type = oneOf(input?.type, BLOCK_TYPES, 'text');
-  const block = { id: cleanLine(input?.id, 80) || uid('blk_'), type };
-  if (type === 'vocab') {
-    block.title = cleanLine(input?.title, 160);
-    block.items = (Array.isArray(input?.items) ? input.items : []).slice(0, 80).map((item) => ({
-      term: cleanLine(item?.term, 120),
-      meaning: cleanLine(item?.meaning, 400),
-      example: cleanLine(item?.example, 400),
-    })).filter((item) => item.term);
-  } else if (type === 'grammar') {
-    block.title = cleanLine(input?.title, 160);
-    block.text = cleanText(input?.text, 8000);
-    block.examples = (Array.isArray(input?.examples) ? input.examples : []).slice(0, 30).map((example) => cleanLine(example, 400)).filter(Boolean);
-  } else if (type === 'passage') {
-    block.title = cleanLine(input?.title, 160);
-    block.text = cleanText(input?.text, 20000);
-  } else {
-    block.text = cleanText(input?.text, 20000);
-    if (type === 'note') block.text = cleanText(input?.text, 4000);
-  }
-  return block;
-}
-
-function normalizeExercise(input) {
-  const kind = oneOf(input?.kind, EXERCISE_KINDS, 'choice');
-  const rawTier = Number(input?.tier);
-  const tier = [1, 2, 3].includes(rawTier) ? rawTier : null;
-  const exercise = {
-    id: cleanLine(input?.id, 80) || uid('ex_'),
-    kind,
-    tier,
-    prompt: cleanText(input?.prompt, 2000),
-    explanation: cleanText(input?.explanation, 2000),
-    hint: cleanText(input?.hint, 1000),
-    zhSupport: cleanText(input?.zhSupport, 1000),
-  };
-  if (kind === 'choice') {
-    exercise.options = (Array.isArray(input?.options) ? input.options : [])
-      .slice(0, 10)
-      .map((option) => cleanLine(typeof option === 'string' ? option : option?.label, 400))
-      .filter(Boolean);
-    const answer = Number(input?.answer);
-    exercise.answer = Number.isInteger(answer) && answer >= 0 && answer < exercise.options.length ? answer : 0;
-  } else {
-    exercise.answer = cleanText(input?.answer, 4000);
-  }
-  return exercise;
-}
-
-function normalizeContent(input) {
-  const source = input && typeof input === 'object' ? input : {};
-  const blocks = (Array.isArray(source.blocks) ? source.blocks : []).slice(0, 80).map(normalizeBlock);
-  const exercises = (Array.isArray(source.exercises) ? source.exercises : []).slice(0, 60).map(normalizeExercise);
-  return {
-    intro: cleanText(source.intro, 4000),
-    blocks,
-    exercises,
-  };
-}
+// Block / exercise / content normalisation lives in lesson-schema.mjs so the
+// importer, editor, ops endpoint and AI fixer share one definition. Invalid
+// choice answers become `null` there (never silently option A).
 
 function normalizeAssign(input, existing = null) {
   const source = input || existing || { mode: 'class', studentIds: [], classCodes: [] };
@@ -730,6 +1142,7 @@ function buildMaterial(input, existing = null) {
     createdBy: existing?.createdBy || cleanLine(input.createdBy, 80) || 'Teacher',
     createdAt: existing?.createdAt || nowIso(),
     updatedAt: nowIso(),
+    rev: Number.isInteger(existing?.rev) ? existing.rev : 1,
     copiedFrom: existing?.copiedFrom || null,
   };
 }
@@ -899,7 +1312,10 @@ function computeProgress(entry, material) {
 function gradeExercise(exercise, value) {
   if (!exercise) return false;
   if (exercise.kind === 'choice') {
-    return Number(value) === Number(exercise.answer);
+    // No valid key (e.g. a parser-flagged import): do not mark right or wrong.
+    if (!isValidChoiceAnswer(exercise)) return null;
+    if (value === null || value === undefined || value === '') return false;
+    return Number(value) === exercise.answer;
   }
   if (exercise.kind === 'fill') {
     const accepted = String(exercise.answer || '')
@@ -1035,6 +1451,10 @@ export async function handleLibraryApi(req, res, url, ctx) {
   const parts = pathname.split('/').filter(Boolean);
 
   try {
+    // Pick up changes made to library.json by other processes before reading
+    // or writing, so they are neither hidden nor overwritten.
+    reloadIfChangedExternally();
+
     /* ---------- Student-facing ---------- */
     if (req.method === 'GET' && pathname === '/api/library/catalog') {
       const teacher = isTeacherRequest(req, url);
@@ -1060,6 +1480,47 @@ export async function handleLibraryApi(req, res, url, ctx) {
           material: sanitizeMaterial(material),
           progress,
           viewer: teacher ? 'teacher' : 'student',
+        });
+      }
+      if (req.method === 'POST' && parts[4] === 'report' && parts.length === 5) {
+        if (!student) return jsonResponse(ctx, res, 401, { error: 'Please sign in as a learner to report a question.' });
+        const body = await ctx.readJson(req);
+        const exerciseId = cleanLine(body.exerciseId, 80);
+        const exercise = (material.content?.exercises || []).find((item) => item.id === exerciseId);
+        if (!exercise) return jsonResponse(ctx, res, 400, { error: 'That question was not found.' });
+        const reason = String(body.reason || '');
+        if (!REPORT_REASONS.includes(reason)) {
+          return jsonResponse(ctx, res, 400, { error: `Please choose a reason: ${REPORT_REASONS.join(', ')}.` });
+        }
+        const note = cleanLine(body.note, 140);
+        const store = loadReports();
+        const mine = store.reports.filter((report) => report.studentId === student.id && report.materialId === material.id);
+        if (mine.length >= MAX_REPORTS_PER_STUDENT_LESSON) {
+          return jsonResponse(ctx, res, 429, { error: 'Thank you! You have already sent 3 reports for this lesson. Your teacher will look at them.' });
+        }
+        const report = {
+          id: uid('rep_'),
+          materialId: material.id,
+          materialRev: material.rev || 1,
+          exerciseId,
+          studentId: student.id,
+          studentName: student.name || '',
+          classCode: student.classCode || '',
+          reason,
+          note,
+          studentAnswer: library.progress[student.id]?.[material.id]?.answers?.[exerciseId]?.value ?? null,
+          status: 'open',
+          createdAt: nowIso(),
+          resolvedAt: null,
+          resolvedBy: null,
+          resolution: '',
+        };
+        store.reports.push(report);
+        persistReports();
+        return jsonResponse(ctx, res, 201, {
+          ok: true,
+          report: { id: report.id, exerciseId, reason, note, createdAt: report.createdAt },
+          remaining: MAX_REPORTS_PER_STUDENT_LESSON - mine.length - 1,
         });
       }
       if (req.method === 'POST' && parts[4] === 'progress' && student) {
@@ -1131,6 +1592,23 @@ export async function handleLibraryApi(req, res, url, ctx) {
 
     if (req.method === 'GET' && pathname === '/api/teacher/library') {
       return jsonResponse(ctx, res, 200, teacherLibraryPayload());
+    }
+
+    if (req.method === 'GET' && pathname === '/api/teacher/library/attention') {
+      return jsonResponse(ctx, res, 200, attentionPayload({ includeResolved: url.searchParams.get('include') === 'all' }));
+    }
+
+    if (req.method === 'POST' && parts[3] === 'reports' && parts[4] && parts[5] === 'resolve' && parts.length === 6) {
+      const store = loadReports();
+      const report = store.reports.find((item) => item.id === parts[4]);
+      if (!report) return jsonResponse(ctx, res, 404, { error: 'Report not found.' });
+      const body = await ctx.readJson(req);
+      report.status = 'resolved';
+      report.resolvedAt = nowIso();
+      report.resolvedBy = actorFrom(req, url);
+      report.resolution = cleanLine(body.note ?? body.resolution, 280);
+      persistReports();
+      return jsonResponse(ctx, res, 200, { ok: true, report });
     }
 
     if (req.method === 'GET' && pathname === '/api/teacher/library/export.csv') {
@@ -1217,9 +1695,13 @@ export async function handleLibraryApi(req, res, url, ctx) {
     if (req.method === 'POST' && pathname === '/api/teacher/library/materials') {
       const body = await ctx.readJson(req);
       const material = buildMaterial(body);
+      const validation = validateLesson(material, { zhScript: zhScript() });
+      if (material.status === 'published' && !validation.ok) {
+        return jsonResponse(ctx, res, 422, publishBlockedPayload(validation));
+      }
       library.materials.push(material);
       persist();
-      return jsonResponse(ctx, res, 201, { material: sanitizeMaterial(material) });
+      return jsonResponse(ctx, res, 201, { material: sanitizeMaterial(material), rev: material.rev, validation });
     }
 
     if (parts[1] === 'teacher' && parts[2] === 'library' && parts[3] === 'materials' && parts[4]) {
@@ -1229,9 +1711,119 @@ export async function handleLibraryApi(req, res, url, ctx) {
       if (req.method === 'PATCH' && parts.length === 5) {
         const body = await ctx.readJson(req);
         const updated = buildMaterial(body, material);
-        Object.assign(material, updated);
-        persist();
-        return jsonResponse(ctx, res, 200, { material: sanitizeMaterial(material) });
+        const validation = validateLesson(updated, { zhScript: zhScript() });
+        if (updated.status === 'published' && !validation.ok) {
+          return jsonResponse(ctx, res, 422, publishBlockedPayload(validation));
+        }
+        const result = commitMaterial(material.id, updated, {
+          baseRev: body.baseRev ?? null,
+          actor: actorFrom(req, url),
+          reason: cleanLine(body.reason, 60) || 'edit',
+          summary: cleanLine(body.summary, 300),
+        });
+        return jsonResponse(ctx, res, 200, {
+          material: sanitizeMaterial(result.material),
+          rev: result.rev,
+          diff: result.diff,
+          summary: result.summary,
+          regradedCount: result.regradedCount,
+          impact: result.impact,
+          validation,
+        });
+      }
+
+      if (req.method === 'POST' && parts[5] === 'commit' && parts.length === 6) {
+        const body = await ctx.readJson(req);
+        if (body.baseRev === undefined || body.baseRev === null || !Number.isInteger(Number(body.baseRev))) {
+          return jsonResponse(ctx, res, 400, { error: 'baseRev is required so changes are applied to the version you reviewed.', code: 'BASE_REV_REQUIRED', currentRev: material.rev || 1 });
+        }
+        if (Number(body.baseRev) !== (material.rev || 1)) {
+          return jsonResponse(ctx, res, 409, { error: 'This lesson was changed somewhere else. Reload it and review the changes again.', code: 'REV_CONFLICT', currentRev: material.rev || 1, baseRev: Number(body.baseRev) });
+        }
+        const applied = applyOps(material, body.ops);
+        if (!applied.ok) {
+          return jsonResponse(ctx, res, 400, { error: applied.errors[0]?.message || 'Those changes could not be applied.', code: 'OPS_REJECTED', errors: applied.errors });
+        }
+        const validation = validateLesson(applied.next, { zhScript: zhScript() });
+        const impact = computeMaterialImpact(material, applied.next);
+        if (body.dryRun === true || url.searchParams.get('dryRun') === '1') {
+          return jsonResponse(ctx, res, 200, {
+            dryRun: true,
+            baseRev: material.rev || 1,
+            diff: applied.diff,
+            summary: summarizeDiff(applied.diff),
+            validation,
+            impact,
+            preview: sanitizeMaterial(applied.next),
+          });
+        }
+        if (applied.next.status === 'published' && !validation.ok) {
+          return jsonResponse(ctx, res, 422, { ...publishBlockedPayload(validation), diff: applied.diff });
+        }
+        const result = commitMaterial(material.id, applied.next, {
+          baseRev: Number(body.baseRev),
+          actor: actorFrom(req, url),
+          reason: cleanLine(body.reason, 60) || 'ops',
+          summary: cleanLine(body.summary, 300),
+        });
+        return jsonResponse(ctx, res, 200, {
+          ok: true,
+          material: sanitizeMaterial(result.material),
+          rev: result.rev,
+          diff: result.diff,
+          summary: result.summary,
+          regradedCount: result.regradedCount,
+          impact: result.impact,
+          validation,
+        });
+      }
+
+      if (req.method === 'GET' && parts[5] === 'history' && parts.length === 6) {
+        return jsonResponse(ctx, res, 200, {
+          materialId: material.id,
+          currentRev: material.rev || 1,
+          history: getMaterialHistory(material.id),
+        });
+      }
+
+      if (req.method === 'GET' && parts[5] === 'history' && parts[6] && parts.length === 7) {
+        const snapshot = getMaterialSnapshot(material.id, parts[6]);
+        if (!snapshot) return jsonResponse(ctx, res, 404, { error: 'That version is no longer in the history.' });
+        return jsonResponse(ctx, res, 200, {
+          rev: snapshot.rev,
+          at: snapshot.at,
+          actor: snapshot.actor,
+          reason: snapshot.reason,
+          summary: snapshot.summary,
+          material: sanitizeMaterial(snapshot.material),
+          // What restoring this version would change, relative to the current version.
+          diff: diffLessons(material, { ...material, ...pickRestorable(snapshot.material) }),
+          impact: computeMaterialImpact(material, { ...material, ...pickRestorable(snapshot.material) }),
+        });
+      }
+
+      if (req.method === 'POST' && parts[5] === 'restore' && parts.length === 6) {
+        const body = await ctx.readJson(req);
+        const snapshot = getMaterialSnapshot(material.id, body.rev);
+        if (!snapshot) return jsonResponse(ctx, res, 404, { error: 'That version is no longer in the history.' });
+        // Restore lesson content + details. Status, assignment, folder and
+        // NCE link stay as they are now (those are classroom decisions, not edits).
+        const restored = { ...material, ...pickRestorable(snapshot.material) };
+        const result = commitMaterial(material.id, restored, {
+          baseRev: body.baseRev ?? null,
+          actor: actorFrom(req, url),
+          reason: 'restore',
+          summary: `Restored version ${snapshot.rev}`,
+        });
+        return jsonResponse(ctx, res, 200, {
+          ok: true,
+          material: sanitizeMaterial(result.material),
+          rev: result.rev,
+          restoredFrom: snapshot.rev,
+          diff: result.diff,
+          regradedCount: result.regradedCount,
+          impact: result.impact,
+        });
       }
 
       if (req.method === 'DELETE' && parts.length === 5) {
@@ -1298,48 +1890,120 @@ export async function handleLibraryApi(req, res, url, ctx) {
       const body = await ctx.readJson(req);
       const markdown = String(body.markdown || '').trim();
       if (!markdown) return jsonResponse(ctx, res, 400, { error: 'Please paste Markdown lesson content to import.' });
-      const parsed = parseMarkdownLessons(markdown);
+      const currentZhScript = zhScript();
+      const { lessons: parsed, diagnostics } = parseMarkdownLessonsWithDiagnostics(markdown, { zhScript: currentZhScript });
       if (!parsed.length) {
-        return jsonResponse(ctx, res, 400, { error: 'No valid lessons found. Make sure each lesson starts with "# Title: ...".' });
+        return jsonResponse(ctx, res, 400, { error: 'No valid lessons found. Make sure each lesson starts with "# Title: ...".', diagnostics });
       }
       if (parsed.length > 40) {
         return jsonResponse(ctx, res, 400, { error: 'Please import up to 40 lessons at a time.' });
       }
       const folderId = body.folderId || null;
-      const status = oneOf(body.status, STATUSES, 'draft');
+      const requestedStatus = oneOf(body.status, STATUSES, 'draft');
       const assign = normalizeAssign(body.assign || { mode: 'class', studentIds: [], classCodes: [] });
       const replaceExisting = Boolean(body.replaceExisting);
-      const imported = [];
+      const dryRun = body.dryRun === true || url.searchParams.get('dryRun') === '1';
 
-      parsed.forEach((lesson) => {
+      const previews = parsed.map((lesson, lessonIndex) => {
+        const lessonDiags = diagnostics.filter((d) => d.lessonIndex === lessonIndex);
         const existing = replaceExisting
-          ? library.materials.find((m) => m.title.toLowerCase() === lesson.title.toLowerCase())
+          ? library.materials.find((m) => String(m.title || '').toLowerCase() === String(lesson.title || '').toLowerCase())
           : null;
+        let preparedExercises = lesson.content?.exercises || [];
+        let preserved = null;
+        let impact = null;
         if (existing) {
-          const updated = buildMaterial({
-            ...lesson,
-            folderId: folderId !== null ? folderId : existing.folderId,
-            status,
-            assign,
-          }, existing);
-          const idx = library.materials.findIndex((m) => m.id === existing.id);
-          library.materials[idx] = updated;
-          imported.push(updated);
-        } else {
-          const created = buildMaterial({
-            ...lesson,
-            folderId,
-            status,
-            assign,
+          const progressMap = progressForMaterial(existing.id);
+          preserved = preserveExerciseIds(existing.content?.exercises || [], preparedExercises, progressMap);
+          preparedExercises = preserved.exercises;
+        }
+        const candidate = buildMaterial({
+          ...lesson,
+          content: { ...(lesson.content || {}), exercises: preparedExercises },
+          folderId: existing ? (folderId !== null ? folderId : existing.folderId) : folderId,
+          status: requestedStatus,
+          assign,
+        }, existing);
+        const validation = validateLesson(candidate, { zhScript: currentZhScript });
+        if (existing) {
+          impact = {
+            ...computeMaterialImpact(existing, candidate),
+            matchedCount: preserved.matchedCount,
+            answersKept: preserved.answersKept,
+            answersDropped: preserved.answersDropped,
+          };
+        }
+        const exs = candidate.content?.exercises || [];
+        const tierCounts = {
+          1: exs.filter((e) => e.tier === 1).length,
+          2: exs.filter((e) => e.tier === 2).length,
+          3: exs.filter((e) => e.tier === 3).length,
+        };
+        const cnCount = exs.filter((e) => e.zhSupport && e.zhSupport.trim()).length;
+        return {
+          lessonIndex,
+          title: candidate.title,
+          level: candidate.level,
+          topic: candidate.topic,
+          exerciseCount: exs.length,
+          tierCounts,
+          cnCount,
+          existingId: existing?.id || null,
+          existingRev: existing?.rev || null,
+          validation,
+          diagnostics: lessonDiags,
+          impact,
+          rawChunk: lesson._raw || '',
+          candidate,
+          existing,
+        };
+      });
+
+      if (dryRun) {
+        return jsonResponse(ctx, res, 200, {
+          dryRun: true,
+          count: previews.length,
+          diagnostics,
+          zhScript: currentZhScript,
+          previews: previews.map(({ candidate: _c, existing: _e, ...rest }) => rest),
+        });
+      }
+
+      const imported = [];
+      let totalRegraded = 0;
+      const forcedDraft = [];
+      const newMaterials = [];
+      previews.forEach((item) => {
+        const finalCandidate = { ...item.candidate };
+        if (finalCandidate.status === 'published' && !item.validation.ok) {
+          finalCandidate.status = 'draft';
+          forcedDraft.push(finalCandidate.title);
+        }
+        if (item.existing) {
+          const liveExisting = findMaterial(item.existing.id);
+          const committed = commitMaterial(item.existing.id, finalCandidate, {
+            baseRev: liveExisting ? (liveExisting.rev || 1) : (item.existing.rev || 1),
+            actor: actorFrom(req, url),
+            reason: 'import',
+            summary: `Re-imported from Markdown (${finalCandidate.content.exercises.length} questions)`,
           });
-          library.materials.push(created);
-          imported.push(created);
+          imported.push(committed.material);
+          totalRegraded += committed.regradedCount || 0;
+        } else {
+          newMaterials.push(finalCandidate);
+          imported.push(finalCandidate);
         }
       });
-      persist();
+      if (newMaterials.length) {
+        library.materials.push(...newMaterials);
+        persist();
+      }
       return jsonResponse(ctx, res, 201, {
         ok: true,
         count: imported.length,
+        regradedCount: totalRegraded,
+        forcedDraft,
+        diagnostics,
         materials: imported.map(sanitizeMaterial),
       });
     }
@@ -1386,7 +2050,7 @@ export async function handleLibraryApi(req, res, url, ctx) {
   } catch (error) {
     const status = error.status || 500;
     if (status >= 500) console.error(error);
-    if (!res.headersSent) return jsonResponse(ctx, res, status, { error: error.message || 'Library request failed.' });
+    if (!res.headersSent) return jsonResponse(ctx, res, status, { error: error.message || 'Library request failed.', ...(error.payload || {}) });
     return true;
   }
 }
@@ -1408,6 +2072,7 @@ function duplicateMaterial(material) {
     copiedFrom: material.id,
     createdAt: nowIso(),
     updatedAt: nowIso(),
+    rev: 1,
     attachments: [],
   };
   (material.attachments || []).forEach((attachment) => {

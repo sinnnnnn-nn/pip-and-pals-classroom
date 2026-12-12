@@ -6,7 +6,8 @@
   "description": "A gentle, SEN-friendly English practice app with teacher accounts, progress dashboards and a custom material library.",
   "scripts": {
     "start": "node server.mjs",
-    "dev": "node --watch server.mjs"
+    "dev": "node --watch server.mjs",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=18"

@@ -2764,6 +2764,17 @@ function classroomSettingsOverlay() {
 
           <div class="classroom-settings-box">
             <div class="field-group">
+              <label for="cfg-zh-script">Optional Chinese support script (中文輔助字體)</label>
+              <select id="cfg-zh-script" name="zhScript">
+                <option value="zh-HK" ${(cfg.zhScript || 'zh-HK') === 'zh-HK' ? 'selected' : ''}>Traditional Chinese · Hong Kong (繁體中文 — Recommended)</option>
+                <option value="zh-CN" ${cfg.zhScript === 'zh-CN' ? 'selected' : ''}>Simplified Chinese (简体中文)</option>
+              </select>
+              <p class="field-hint">Used by lint checks and AI tools when writing optional per-question Chinese support.</p>
+            </div>
+          </div>
+
+          <div class="classroom-settings-box">
+            <div class="field-group">
               <label for="cfg-signup-policy">Teacher account sign-up protection</label>
               <select id="cfg-signup-policy" name="signupPolicy">
                 <option value="auto" ${cfg.signupPolicy === 'auto' ? 'selected' : ''}>Auto-lock after first teacher account (Recommended)</option>
@@ -3415,10 +3426,11 @@ document.addEventListener('submit', (event) => {
     const pinEnabled = event.target.querySelector('input[name="pinEnabled"]')?.checked ?? false;
     const newPin = String(form.get('newPin') || '').trim();
     const signupPolicy = String(form.get('signupPolicy') || 'auto');
+    const zhScript = String(form.get('zhScript') || 'zh-HK');
     const activeClassCode = state.teacher.selectedClassCode && state.teacher.selectedClassCode !== 'ALL'
       ? state.teacher.selectedClassCode
       : classes[0]?.code;
-    saveClassroomSettings({ classes, activeClassCode, pinEnabled, newPin, signupPolicy });
+    saveClassroomSettings({ classes, activeClassCode, pinEnabled, newPin, signupPolicy, zhScript });
   }
 });
 
