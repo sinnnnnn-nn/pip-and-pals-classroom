@@ -1,0 +1,14 @@
+{
+  "name": "pip-and-pals-english",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A gentle, SEN-friendly English practice app with teacher accounts, progress dashboards and a custom material library.",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

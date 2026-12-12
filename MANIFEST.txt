@@ -1,0 +1,70 @@
+PIP & PALS — FULL PROJECT PACKAGE
+Generated: 2026-12-03 12:34:24 HKT
+Package: Pip_and_Pals_Full_2026-12-03
+
+WHAT TO DO FIRST
+1. Open START_HERE.html
+2. Install Node.js 18+
+3. Run ./start.sh (macOS/Linux) or node server.mjs (Windows)
+4. Open http://127.0.0.1:4173/
+
+INCLUDED DATA
+- data/store.json: learners and NCE progress
+- data/library.json: custom materials, folders and progress
+- data/uploads/: uploaded PDF/image/audio/video files
+- data/teachers.json: teacher accounts (currently empty)
+- data/teacher-secret: teacher session signing secret
+
+FILE LIST
+       248  .gitignore
+      9573  CONTENT_GUIDE.md
+       614  MANIFEST.txt
+      4105  MOVE_TO_NEW_DEVICE.md
+     14608  README.md
+   1484188  START_HERE.html
+     23242  build_planning_sheet.py
+     29868  data/library.json
+     25718  data/store.json
+        96  data/teacher-secret
+       122  data/teachers.json
+  81749728  data/uploads/mat_924df6ce-6046-4d21-bef1-1b31de78d9e3/att_f2fb8e42-c514-4efa-9fed-a0b7a7a3c629-Grammar_IELTS.pdf
+  25961588  data/uploads/mat_b36dcbc0-62ca-4652-90cc-9b957c484d3f/att_f69f1e8e-8686-43ba-80ec-555cf42d2954-nc4-teacher-book.pdf
+     57198  library.mjs
+     30449  output/English_End_of_Term_Planning_Sheet.docx
+    193821  output/English_End_of_Term_Planning_Sheet.pdf
+    182406  output/English_End_of_Term_Planning_Sheet_preview.png
+       364  package.json
+    128684  public/app.js
+     25516  public/data.js
+       480  public/favicon.svg
+      1043  public/index.html
+    116400  public/library.js
+    155392  public/styles.css
+    314043  screenshots/01-landing.png
+    255906  screenshots/02-join.png
+    373033  screenshots/03-learner-home-full.png
+    270159  screenshots/03-learner-home.png
+    207235  screenshots/04-learn.png
+    190952  screenshots/05-practice.png
+    243451  screenshots/06-teacher-login.png
+    397210  screenshots/07-teacher-dashboard-full.png
+    283791  screenshots/07-teacher-dashboard.png
+    253670  screenshots/08-teacher-support.png
+    143818  screenshots/09-mobile-home.png
+    104176  screenshots/10-mobile-practice.png
+    422133  screenshots/11-library-student.png
+    255570  screenshots/12-library-reader.png
+     99857  screenshots/13-library-exercises.png
+    112425  screenshots/14-library-lesson-extras.png
+    339043  screenshots/15-library-teacher.png
+    310270  screenshots/16-library-progress.png
+    197372  screenshots/17-library-editor.png
+    453413  screenshots/19-library-mobile.png
+    341952  screenshots/20-teacher-signup.png
+    290146  screenshots/21-teacher-account-dashboard.png
+     24398  server.mjs
+       629  start.sh
+     11418  teachers.mjs
+
+TOTAL FILES: 49
+TOTAL SIZE: 111M

@@ -1,0 +1,24 @@
+node_modules/
+.DS_Store
+.chrome-profile/
+
+# Runtime & secret data (never commit teacher credentials, PINs, API keys, or student records)
+data/store.json
+data/store.json.tmp
+data/library.json
+data/library.json.tmp
+data/library.json.broken-*
+data/library.json.external-*
+data/uploads/
+data/teachers.json
+data/teachers.json.tmp
+data/teachers.json.broken-*
+data/teacher-secret
+data/classroom-settings.json
+data/classroom-settings.json.tmp
+data/ai-settings.json
+data/ai-settings.json.tmp
+data/ai-usage.json
+data/reports.json
+data/reports.json.tmp
+data/history/
