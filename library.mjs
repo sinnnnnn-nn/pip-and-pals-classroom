@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { COURSE } from './public/data.js';
 import { isTeacherRequest, teacherFromRequest } from './teachers.mjs';
 import { parseMarkdownLessonsWithDiagnostics } from './lesson-parser.mjs';
@@ -691,6 +692,7 @@ function demoMaterial(spec) {
 
 function seedLibrary(students = []) {
   const folders = [
+    { id: 'fld_grammar_micro', name: 'Grammar Micro-Lessons', description: 'Bite-sized EMI interactive grammar lessons with Tier 1–3 practice and optional per-question Chinese support.', color: 'sky', createdAt: dayAgo(42), updatedAt: dayAgo(1) },
     { id: 'fld_extras', name: 'Extra practice', description: 'Grammar, vocabulary and exercises that sit beside the NCE path.', color: 'mint', createdAt: dayAgo(40), updatedAt: dayAgo(40) },
     { id: 'fld_stories', name: 'Reading corner', description: 'Extra stories for calm, independent reading.', color: 'peach', createdAt: dayAgo(38), updatedAt: dayAgo(38) },
     { id: 'fld_teacher', name: 'Teacher resources', description: 'Reference books, answer keys and planning documents.', color: 'lilac', createdAt: dayAgo(30), updatedAt: dayAgo(30) },
@@ -933,11 +935,39 @@ function seedLibrary(students = []) {
     }),
   ];
 
+  const starterLessons = [];
+  try {
+    const starterPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'raw_lessons', 'batch_01_05.md');
+    if (fs.existsSync(starterPath)) {
+      const md = fs.readFileSync(starterPath, 'utf8');
+      const { lessons } = parseMarkdownLessonsWithDiagnostics(md, { zhScript: 'zh-HK' });
+      lessons.forEach((lesson, idx) => {
+        starterLessons.push(demoMaterial({
+          id: `mat_starter_grammar_${String(idx + 1).padStart(2, '0')}`,
+          title: lesson.title,
+          summary: lesson.summary,
+          type: 'grammar',
+          level: lesson.level || 'A2',
+          topic: lesson.topic || 'Grammar',
+          folderId: 'fld_grammar_micro',
+          status: 'published',
+          assign: { mode: 'class', studentIds: [], classCodes: [] },
+          updatedAt: dayAgo(1),
+          content: normalizeContent(lesson.content),
+        }));
+      });
+    }
+  } catch {
+    // Starter Markdown batch is optional.
+  }
+
+  const allMaterials = [...starterLessons, ...materials];
+
   library = {
     version: LIBRARY_VERSION,
     folders,
-    materials,
-    progress: seedProgress(students, materials),
+    materials: allMaterials,
+    progress: seedProgress(students, allMaterials),
     createdAt: nowIso(),
     updatedAt: nowIso(),
   };

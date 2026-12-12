@@ -381,72 +381,50 @@ function seedStore() {
   const now = Date.now();
   const specs = [
     {
-      name: 'Ava', avatar: 'bunny', joinedDaysAgo: 22,
+      name: 'Mia (测试)', avatar: 'fox', classCode: 'Y-8', joinedDaysAgo: 10,
       attempts: [
-        { lessonId: 'hello', score: 5, daysAgo: 9 },
-        { lessonId: 'things', score: 4, daysAgo: 7 },
-        { lessonId: 'meet', score: 5, daysAgo: 5 },
-        { lessonId: 'jobs', score: 4, daysAgo: 2 },
-        { lessonId: 'feelings', score: 4, daysAgo: 1 },
-      ],
-      practice: ['clothes'],
-    },
-    {
-      name: 'Isla', avatar: 'owl', joinedDaysAgo: 26,
-      attempts: [
-        { lessonId: 'hello', score: 5, daysAgo: 12 },
-        { lessonId: 'things', score: 5, daysAgo: 10 },
-        { lessonId: 'meet', score: 5, daysAgo: 8 },
-        { lessonId: 'jobs', score: 4, daysAgo: 6 },
-        { lessonId: 'feelings', score: 5, daysAgo: 3 },
-        { lessonId: 'clothes', score: 5, daysAgo: 1 },
-      ],
-    },
-    {
-      name: 'Mia', avatar: 'fox', joinedDaysAgo: 15,
-      attempts: [
-        { lessonId: 'hello', score: 4, daysAgo: 6 },
-        { lessonId: 'things', score: 5, daysAgo: 5 },
-        { lessonId: 'meet', score: 3, daysAgo: 3 },
-      ],
-      practice: ['jobs'],
-    },
-    {
-      name: 'Leo', avatar: 'panda', joinedDaysAgo: 11,
-      attempts: [
-        { lessonId: 'hello', score: 3, daysAgo: 8 },
-        { lessonId: 'things', score: 2, daysAgo: 6 },
-        { lessonId: 'meet', score: 4, daysAgo: 2 },
-      ],
-    },
-    {
-      name: 'Ben', avatar: 'dog', joinedDaysAgo: 9,
-      attempts: [
-        { lessonId: 'hello', score: 4, daysAgo: 4 },
+        { lessonId: 'hello', score: 4, daysAgo: 5 },
         { lessonId: 'things', score: 5, daysAgo: 2 },
-        { lessonId: 'meet', score: 3, daysAgo: 1 },
+      ],
+      practice: ['meet'],
+    },
+    {
+      name: 'Leo (测试)', avatar: 'panda', classCode: 'Y-8', joinedDaysAgo: 8,
+      attempts: [
+        { lessonId: 'hello', score: 3, daysAgo: 4 },
+        { lessonId: 'things', score: 2, daysAgo: 1 },
+      ],
+    },
+    {
+      name: 'Ava (测试)', avatar: 'bunny', classCode: 'Y-9', joinedDaysAgo: 12,
+      attempts: [
+        { lessonId: 'hello', score: 5, daysAgo: 6 },
+        { lessonId: 'things', score: 4, daysAgo: 3 },
+        { lessonId: 'meet', score: 5, daysAgo: 1 },
       ],
       practice: ['jobs'],
     },
     {
-      name: 'Noah', avatar: 'frog', joinedDaysAgo: 8,
+      name: 'Ben (测试)', avatar: 'dog', classCode: 'Y-9', joinedDaysAgo: 7,
       attempts: [
-        { lessonId: 'hello', score: 2, daysAgo: 5 },
-        { lessonId: 'things', score: 2, daysAgo: 4 },
+        { lessonId: 'hello', score: 4, daysAgo: 3 },
       ],
+      practice: ['things'],
     },
     {
-      name: 'Sam', avatar: 'bear', joinedDaysAgo: 19,
+      name: 'Isla (测试)', avatar: 'owl', classCode: 'Y-10', joinedDaysAgo: 14,
       attempts: [
-        { lessonId: 'hello', score: 3, daysAgo: 12 },
-        { lessonId: 'things', score: 4, daysAgo: 10 },
-        { lessonId: 'meet', score: 3, daysAgo: 8 },
+        { lessonId: 'hello', score: 5, daysAgo: 7 },
+        { lessonId: 'things', score: 5, daysAgo: 4 },
+        { lessonId: 'meet', score: 5, daysAgo: 1 },
       ],
+      practice: ['jobs'],
     },
     {
-      name: 'Zara', avatar: 'cat', joinedDaysAgo: 2,
-      attempts: [],
-      practice: ['hello'],
+      name: 'Noah (测试)', avatar: 'frog', classCode: 'Y-10', joinedDaysAgo: 5,
+      attempts: [
+        { lessonId: 'hello', score: 2, daysAgo: 2 },
+      ],
     },
   ];
 
@@ -503,7 +481,9 @@ function seedStore() {
       };
     });
 
-    const assignedClass = classroomSettings.classes[studentIndex % classroomSettings.classes.length] || currentClass();
+    const assignedClass = findClassByCode(spec.classCode)
+      || classroomSettings.classes[studentIndex % classroomSettings.classes.length]
+      || currentClass();
     students.push({
       id: studentId,
       token,

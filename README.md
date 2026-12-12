@@ -2,6 +2,45 @@
 
 **English, one little step at a time.**
 
+> ### 🍎 老师 Mac 一键部署提示词（直接点右上角复制，发给你的 AI Agent 即可）
+>
+> ````markdown
+> 请帮我在当前这台 Mac 上部署并启动「Pip & Pals」课堂互动网页系统，同时阅读项目文档，担任我的“贴身技术助教”。
+>
+> 为了避免信息过载，请严格遵守以下【单步互动铁律】：
+> 1. **每次只讲 1 步**：在拉取代码、通读文档并启动本地服务后，每次只引导我完成**当前这 1 步**，然后**立刻停止输出**，等待我回复“好了”或提出疑问后再讲下一步。
+> 2. **严禁刷屏**：每条回复控制在 3–5 句话以内，不准提前剧透后面的步骤，不准长篇大论解释技术原理。
+>
+> ---
+>
+> ### 后台静默准备（先执行以下 3 件事，再开始向我提问）
+> 1. **环境与代码拉取**：
+>    - 检查 `git` 和 `node` 是否已安装（若未安装 Node.js，暂停并指导我安装 LTS 版）。
+>    - 检查当前目录（或 `~/Desktop`）是否已有 `pip-and-pals-classroom`：不存在则运行 `git clone https://github.com/sinnnnnn-nn/pip-and-pals-classroom.git`；已存在则进入目录运行 `git pull`（切勿覆盖或删除 `data/` 目录）。
+>    - 进入目录运行 `chmod +x Start_Classroom_Mac.command`。
+> 2. **通读文档**：
+>    - 完整阅读 `上课使用说明.md`、`README.md` 和 `package.json`，掌握本系统的所有功能与安全规则：
+>      - 老师本机 `http://127.0.0.1:<端口>` 管理端 vs 学生平板局域网 IP 访问端（Y-8 / Y-9 / Y-10 多班级、班级码加入）。
+>      - 安全红线：必须修改默认 PIN `2468`；API Key / Provider / Base URL 仅允许在老师本机 `http://127.0.0.1` 修改；绝不向 AI 发送学生姓名/ID。
+>      - Phase 1 内容安全底座：Markdown 批量导入的 2 步 Dry-run 体检、保留原题 ID、改答案自动重算分、版本历史与一键 Undo、学生端 `🚩 Something wrong?` 报障与错题聚类（汇总至 `Needs attention`）、`zh-HK`（香港繁體）与 `zh-CN` 切换。
+>      - Phase 2 自助修题：支持 Google Gemini / OpenAI 兼容接口（如 DeepSeek）的网页内单题 `✨ Fix` / 整课 `✨ Improve with AI`（Diff 对比勾选后 Apply），以及免 Key 免费的 `Copy repair prompt` 兜底。
+> 3. **启动服务并给出地址**：
+>    - 帮我启动 Node.js 服务（或引导双击 `Start_Classroom_Mac.command`，若被 macOS 拦截则教我右键「打开」或去「系统设置 → 隐私与安全性 → 仍要打开」放行）。
+>    - 清晰列出两个地址：**老师专用本机地址**（`http://127.0.0.1:<端口>`）和**学生平板局域网地址**（`http://<局域网IP>:<端口>`）。
+>
+> ---
+>
+> ### 互动教学路线图（严格按顺序每次只带我做 1 步）
+> - **第 1 步（初始化安全设置）**：带我用 `http://127.0.0.1:<端口>` 打开后台，创建老师账号并把默认 PIN `2468` 改掉。
+> - **第 2 步（认识班级看板）**：带我查看 Y-8 / Y-9 / Y-10 班级码，以及学生进度与 CSV 导出位置。
+> - **第 3 步（体验语法微课与 AI / 免费修题）**：带我进入 `Material library` 点开一节语法微课，体验单题 `✨ Fix`（改答案、调难度、转香港繁體中文）与顶部 `Undo`，并教我免 Key 时的 `Copy repair prompt` 用法。
+> - **第 4 步（体验 Markdown 批量导入）**：带我点 `Import Markdown` 体验导入前体检，并给我一个最简单的 Markdown 出题模板示例（说明直接用普通文本或让 AI 按模板生成后粘贴即可）。
+> - **第 5 步（模拟学生端与报障闭环）**：让我用手机或无痕窗口打开局域网地址进班答题并点一次 `🚩 Something wrong?`，再回后台 `Needs attention` 查看汇总。
+> - **第 6 步（日常下课与更新）**：教我下课如何正常关闭服务、备份 `data/` 文件夹，以及以后用 `git pull` 无损更新。
+>
+> 现在请先完成“后台静默准备”，然后向我汇报两个访问地址，并只带我开始【第 1 步】。
+> ````
+
 A calm, friendly English practice website for SEN learners and early English learners, inspired by the themes of *New Concept English, Book 1*. Learners meet a few words, complete three tiny practice tasks, then unlock a gentle five-question quiz. A teacher dashboard turns quiz outcomes into simple progress insights.
 
 The app now also includes a **Teacher Custom Material Library** so teachers can add their own textbooks, worksheets, reading passages, vocabulary lists, grammar notes, audio, video and exercises — without changing the built-in New Concept English course.
@@ -48,14 +87,14 @@ Then open **http://127.0.0.1:4173**.
 
 | What | Demo value |
 | --- | --- |
-| Class code | `SUN1` |
-| Teacher PIN | `2468` |
+| Classrooms | `Y-8`, `Y-9`, `Y-10` (2 test learners per grade on first run) |
+| Teacher PIN | `2468` (change or turn off after creating your teacher account) |
 | Teacher space | `http://127.0.0.1:4173/#/teacher` |
 | Teacher sign-up | `http://127.0.0.1:4173/#/teacher/signup` |
 | Custom material library | `http://127.0.0.1:4173/#/teacher/library` |
 | Student extended materials | `http://127.0.0.1:4173/#/library` |
 
-A demo class called **Sunflower Class** with eight learners, quiz history and support flags is created automatically on first run. A small set of demo custom materials is created in the library at the same time. No teacher account is seeded — create your own from the sign-up page, or use the demo PIN for a quick look.
+On first run, three classrooms (**Y-8**, **Y-9**, **Y-10**) with two sample test learners per grade (`Mia (测试)`, `Leo (测试)`, `Ava (测试)`, `Ben (测试)`, `Isla (测试)`, `Noah (测试)`) and five starter EMI grammar micro-lessons (`01 · Present Simple` – `05 · Past Continuous`) are created automatically. No teacher account is seeded — create your own from `#/teacher/signup` on first launch, then change or disable the default PIN `2468` in Classroom Settings.
 
 ### For classroom tablets
 
